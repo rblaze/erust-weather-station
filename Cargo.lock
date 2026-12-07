@@ -10,13 +10,11 @@ checksum = "993a810118f8f37e9c4411c86f1c4c940a09a7ab34b7bf2d88d06f50c553fab7"
 
 [[package]]
 name = "async-scheduler"
-version = "0.8.0"
-source = "git+https://github.com/rblaze/rust-async-scheduler.git#0f511f570b9f44bf3f383c8dcef72115a19d75a0"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64ef15cdb1904bd32a539e416ca4d280ab9081527e5d52335b34bda8086ca847"
 dependencies = [
  "critical-section",
- "futures",
- "portable-atomic",
- "thiserror",
 ]
 
 [[package]]

@@ -15,7 +15,6 @@ use async_scheduler::executor::LocalExecutor;
 use bq24259::BQ24259;
 use cortex_m_rt::entry;
 use embedded_hal_bus::i2c::RefCellDevice;
-use futures::task::LocalFutureObj;
 use rtt_target::debug_rprintln;
 #[cfg(debug_assertions)]
 use rtt_target::rtt_init_print;
@@ -80,18 +79,18 @@ fn main() -> ! {
         let co2_sensor = SCD4x::new(RefCellDevice::new(&board.i2c));
 
         LocalExecutor::new(&env).run([
-            LocalFutureObj::new(pin!(panic_if_exited(lcd_view.task()))),
-            LocalFutureObj::new(pin!(panic_if_exited(charger.task()))),
-            LocalFutureObj::new(pin!(panic_if_exited(co2::task(
+            pin!(panic_if_exited(lcd_view.task())),
+            pin!(panic_if_exited(charger.task())),
+            pin!(panic_if_exited(co2::task(
                 co2_sensor,
                 voc_sensor,
                 &board.usb_serial,
                 &station_data
-            )))),
-            LocalFutureObj::new(pin!(panic_if_exited(buttons::task(
+            ))),
+            pin!(panic_if_exited(buttons::task(
                 board.joystick,
                 &screen_state
-            )))),
+            ))),
         ]);
 
         // Tasks are running forever.
