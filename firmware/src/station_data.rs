@@ -182,7 +182,7 @@ impl StationData {
                 co2_ppm: measurement.co2_ppm,
                 temp_celsius: measurement.temp_celsius,
                 humidity_percent: measurement.humidity_percent,
-                voc_index: voc_index.map(|v| NonZero::new(v)).flatten(),
+                voc_index: voc_index.and_then(NonZero::new),
                 ..data
             }
         });
