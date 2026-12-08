@@ -25,6 +25,8 @@ pub enum Error<I2cErr: embedded_hal::i2c::Error> {
     I2c(#[from] I2cError<I2cErr>),
     #[error(transparent)]
     Sensirion(#[from] sensirion::Error<I2cErr>),
+    #[error(transparent)]
+    GasIndexAlgorithm(#[from] sgp4x_gas_index_algorithm::ConfigError),
 }
 
 impl<I2cError: embedded_hal::i2c::Error> From<Infallible> for Error<I2cError> {

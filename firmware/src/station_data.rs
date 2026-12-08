@@ -1,4 +1,5 @@
 use core::cell::{Cell, RefCell};
+use core::num::NonZero;
 
 use async_scheduler::mailbox::{Error, Mailbox};
 use rtt_target::debug_rprintln;
@@ -13,7 +14,7 @@ pub struct SensorData {
     pub co2_ppm: u16,
     pub temp_celsius: f32,
     pub humidity_percent: f32,
-    pub voc_index: Option<i32>,
+    pub voc_index: Option<NonZero<u16>>,
     pub battery_millivolts: u16,
     pub charger_status: bq24259::registers::SystemStatus,
     pub charger_faults: bq24259::registers::NewFault,
@@ -41,10 +42,8 @@ pub struct HistoryEntry {
 
 const _: () = {
     // Verify that HistoryEntry doesn't increase in size if more data
-    // is added to SensorData. One way to save 4 bytes is to use
-    // Option<NonZero<i32>> for voc_index: it is never less than 1 anyway.
-    // It doesn't help now because HistoryEntry is aligned to 8 bytes.
-    assert!(core::mem::size_of::<HistoryEntry>() == 32);
+    // is added to SensorData.
+    assert!(core::mem::size_of::<HistoryEntry>() == 24);
 };
 
 impl Default for HistoryEntry {
@@ -169,7 +168,7 @@ impl StationData {
     pub fn set_sgp4x_data(
         &self,
         measurement: &sensirion::scd4x::Measurement,
-        voc_index: Option<i32>,
+        voc_index: Option<u16>,
     ) {
         self.sensor_data.update(|data| {
             if data.co2_ppm != measurement.co2_ppm
@@ -183,7 +182,7 @@ impl StationData {
                 co2_ppm: measurement.co2_ppm,
                 temp_celsius: measurement.temp_celsius,
                 humidity_percent: measurement.humidity_percent,
-                voc_index,
+                voc_index: voc_index.map(|v| NonZero::new(v)).flatten(),
                 ..data
             }
         });

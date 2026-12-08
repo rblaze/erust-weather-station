@@ -3,7 +3,7 @@ use embedded_hal::i2c::I2c;
 use rtt_target::debug_rprintln;
 use sensirion::scd4x::SCD4x;
 use sensirion::sgp40::SGP40;
-use sensirion_gas_index_algorithm_rs::{AlgorithmType, GasIndexAlgorithm};
+use sgp4x_gas_index_algorithm::{FixedVocAlgorithm, VocTuning};
 
 use crate::error::Error;
 use crate::station_data::StationData;
@@ -90,10 +90,10 @@ where
 
     co2_sensor.start_low_power_periodic_measurement()?;
 
-    let mut voc_alg = GasIndexAlgorithm::with_sampling_interval(
-        AlgorithmType::Voc,
-        SAMPLING_INTERVAL.as_secs() as f32,
-    );
+    let mut voc_alg = FixedVocAlgorithm::try_with_config(
+        core::time::Duration::from_secs(SAMPLING_INTERVAL.as_secs()),
+        VocTuning::default(),
+    )?;
 
     loop {
         sleep(SAMPLING_INTERVAL).await;
