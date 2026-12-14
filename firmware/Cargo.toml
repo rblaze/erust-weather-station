@@ -7,7 +7,7 @@ edition = "2024"
 async-scheduler = "0.9"
 bq24259 = { git = "https://github.com/rblaze/erust-bq24259.git" }
 embedded-hal = "1"
-fugit = "0.4"
+fugit = "0.6"
 futures = { version = "0.3", default-features = false, features = [
     "async-await",
 ] }
