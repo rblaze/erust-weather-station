@@ -127,7 +127,7 @@ impl firmware::types::EventWaiter for EventWaiter {
 pub struct Watchdog(Iwdg);
 
 impl firmware::types::Watchdog for Watchdog {
-    fn feed(&self) {
+    fn feed(&mut self) {
         self.0.feed();
     }
 }
@@ -163,18 +163,18 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
     // Set clock to 16MHz.
     // Check I2C clock requirements (RM0444 32.4.4) before lowering.
     let clocks = Config::sysclk_hsi(Prescaler::Div1).enable_lsi();
-    let rcc = dp.RCC.constrain(clocks);
+    let mut rcc = dp.RCC.constrain(clocks);
 
-    let gpioa = dp.GPIOA.split(&rcc);
+    let gpioa = dp.GPIOA.split(&mut rcc);
     let _pa10 = gpioa.pa10.into_push_pull_output();
     let _pa15 = gpioa.pa15.into_push_pull_output();
-    let gpiob = dp.GPIOB.split(&rcc);
+    let gpiob = dp.GPIOB.split(&mut rcc);
 
     let mut pwrctl = gpiob.pb0.into_push_pull_output();
     pwrctl.set_high()?;
 
-    let backlight_pwm = BACKLIGHT_PWM.write(dp.TIM4.constrain().pwm(0, u16::MAX, &rcc));
-    let mut adc = dp.ADC.constrain(&rcc);
+    let backlight_pwm = BACKLIGHT_PWM.write(dp.TIM4.constrain().pwm(0, u16::MAX, &mut rcc));
+    let mut adc = dp.ADC.constrain(&mut rcc);
 
     adc.calibrate();
 
@@ -190,10 +190,10 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
     let i2c_sda = gpiob.pb4.into_open_drain_output();
     let i2c_scl = gpiob.pb3.into_open_drain_output();
     let config = i2c::Config::from_cubemx(true, 0, 0x00503D58);
-    let i2c = dp.I2C3.constrain(i2c_sda, i2c_scl, &config, &rcc);
+    let i2c = dp.I2C3.constrain(i2c_sda, i2c_scl, &config, &mut rcc);
 
     let system_timer = dp.LPTIM2.constrain();
-    let ticker = Ticker::new(system_timer, &rcc);
+    let ticker = Ticker::new(system_timer, &mut rcc);
 
     // Upon reset, a pull-down resistor might be present on PB15, PA8, PD0, or PD2,
     // depending on the voltage level on PB0, PA9, PC6, PA10, PD1, and PD3. In order
@@ -242,16 +242,16 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
     exti.listen(Event::Gpio15);
     exti.listen(Event::LpTim2);
 
-    let usb_serial = super::usb::serial_port(dp.USB.constrain(&rcc));
+    let usb_serial = super::usb::serial_port(dp.USB.constrain(dp.CRS, &mut rcc));
 
     unsafe {
-        NVIC::unmask(Interrupt::TIM7);
+        NVIC::unmask(Interrupt::TIM7_LPTIM2);
         NVIC::unmask(Interrupt::EXTI4_15);
         NVIC::unmask(Interrupt::UCPD1_UCPD2_USB);
     }
 
-    let iwdg = Iwdg::new(dp.IWDG);
-    iwdg.start(IwdgPrescaler::Div256, 0xFFF);
+    let mut iwdg = Iwdg::new(dp.IWDG);
+    iwdg.start(IwdgPrescaler::DivideBy256, 0xFFF);
 
     Ok((
         super::env::Env::new(ticker),
@@ -262,9 +262,9 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
                 vbat: gpiob.pb2.into_analog(),
             },
             backlight: Backlight {
-                red: backlight_pwm.bind_pin(gpiob.pb6.into_alternate_function()),
-                green: backlight_pwm.bind_pin(gpiob.pb7.into_alternate_function()),
-                blue: backlight_pwm.bind_pin(gpiob.pb8.into_alternate_function()),
+                red: backlight_pwm.bind_pin(gpiob.pb6.into_alternate()),
+                green: backlight_pwm.bind_pin(gpiob.pb7.into_alternate()),
+                blue: backlight_pwm.bind_pin(gpiob.pb8.into_alternate()),
             },
             display_power: DisplayPowerPin::new(gpiob.pb9.into_push_pull_output()),
             usb_serial,
@@ -285,7 +285,7 @@ static BACKLIGHT_PWM: SafelyInitializedStatic<Pwm<TIM4>> = SafelyInitializedStat
 
 #[interrupt]
 fn EXTI4_15() {
-    let exti = unsafe { EXTI::steal() };
+    let mut exti = unsafe { EXTI::steal() };
 
     if exti.is_pending(Event::Gpio5, SignalEdge::Falling) {
         // Charger interrupt

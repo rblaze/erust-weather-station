@@ -491,7 +491,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stm32g0"
 version = "0.16.0"
-source = "git+https://github.com/stm32-rs/stm32-rs-nightlies#0b43fe4999650ad1a36b2b6b6cc1b54cca4d1b76"
+source = "git+https://github.com/stm32-rs/stm32-rs-nightlies#b8a3a52bcb3f79bddd04dcd4b3e5761d089f7473"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
@@ -502,7 +502,7 @@ dependencies = [
 [[package]]
 name = "stm32g0-hal"
 version = "0.2.1"
-source = "git+https://github.com/rblaze/erust-stm32g0-hal.git#07c560e4444870cc6c803bec59f172acc4a18c48"
+source = "git+https://github.com/rblaze/erust-stm32g0-hal.git#1dbedd0069c3a419fb8ffd0b91883fe63c4739c9"
 dependencies = [
  "bitfield 0.19.5",
  "cortex-m",
@@ -510,12 +510,9 @@ dependencies = [
  "embedded-hal 1.0.0",
  "fugit 0.6.0",
  "paste",
- "rtt-target",
- "scopeguard",
  "stm32g0",
  "thiserror",
  "usb-device",
- "vcell",
 ]
 
 [[package]]

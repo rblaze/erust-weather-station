@@ -15,7 +15,7 @@ pub trait OnOff {
 }
 
 pub trait Watchdog {
-    fn feed(&self);
+    fn feed(&mut self);
 }
 
 pub trait Joystick {

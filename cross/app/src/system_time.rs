@@ -21,7 +21,7 @@ impl Ticker {
     const MAX_COUNTER: u16 = u16::MAX;
     const CYCLE_LENGTH: TimerTicks = (Self::MAX_COUNTER as TimerTicks) + 1;
 
-    pub fn new(timer: LowPowerTimer<LPTIM2>, rcc: &Rcc) -> Self {
+    pub fn new(timer: LowPowerTimer<LPTIM2>, rcc: &mut Rcc) -> Self {
         debug_assert!(TIMER.get().is_none());
 
         // Set largest prescaler and longest reload cycle.
@@ -160,7 +160,7 @@ unsafe impl Sync for SystemTimer {}
 static TIMER: OnceCell<SystemTimer> = OnceCell::new();
 
 #[interrupt]
-fn TIM7() {
+fn TIM7_LPTIM2() {
     let timer = &TIMER
         .get()
         .expect("Interrupt from uninitialized timer")
