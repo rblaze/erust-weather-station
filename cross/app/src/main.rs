@@ -4,7 +4,6 @@
 
 mod board;
 mod env;
-mod statics;
 mod system_time;
 mod usb;
 

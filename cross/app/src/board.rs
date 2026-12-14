@@ -3,6 +3,7 @@ use core::cell::RefCell;
 use core::marker::PhantomData;
 
 use embedded_hal::digital::{InputPin, OutputPin};
+use static_cell::StaticCell;
 use stm32g0_hal::adc::{Adc, AdcExt};
 use stm32g0_hal::exti::{Event, ExtiExt};
 use stm32g0_hal::gpio::gpiob::{PB2, PB9, PB10, PB11, PB12, PB13, PB14, PB15};
@@ -19,7 +20,6 @@ use stm32g0_hal::usb::UsbExt;
 
 use firmware::error::Error;
 
-use crate::statics::SafelyInitializedStatic;
 use crate::system_time::Ticker;
 use crate::usb::{UsbPowerControl, UsbSerialPort};
 
@@ -173,7 +173,7 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
     let mut pwrctl = gpiob.pb0.into_push_pull_output();
     pwrctl.set_high()?;
 
-    let backlight_pwm = BACKLIGHT_PWM.write(dp.TIM4.constrain().pwm(0, u16::MAX, &mut rcc));
+    let backlight_pwm = BACKLIGHT_PWM.init(dp.TIM4.constrain().pwm(0, u16::MAX, &mut rcc));
     let mut adc = dp.ADC.constrain(&mut rcc);
 
     adc.calibrate();
@@ -281,7 +281,7 @@ static CHARGER_EVENT: async_scheduler::sync::mailbox::Mailbox<()> =
     async_scheduler::sync::mailbox::Mailbox::new();
 static JOYSTICK_EVENT: async_scheduler::sync::mailbox::Mailbox<()> =
     async_scheduler::sync::mailbox::Mailbox::new();
-static BACKLIGHT_PWM: SafelyInitializedStatic<Pwm<TIM4>> = SafelyInitializedStatic::new();
+static BACKLIGHT_PWM: StaticCell<Pwm<TIM4>> = StaticCell::new();
 
 #[interrupt]
 fn EXTI4_15() {

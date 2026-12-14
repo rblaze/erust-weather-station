@@ -5,6 +5,7 @@ use async_scheduler::sync::mailbox::Mailbox;
 use critical_section::Mutex;
 use rtt_target::debug_rprintln;
 use scopeguard::defer;
+use static_cell::StaticCell;
 use stm32g0_hal::pac::interrupt;
 use usb_device::LangID;
 use usb_device::bus::UsbBusAllocator;
@@ -15,7 +16,6 @@ use usb_device::device::{
 use firmware::error::Error;
 
 use crate::board::I2cError;
-use crate::statics::SafelyInitializedStatic;
 
 pub type UsbBus = stm32g0_hal::usb::Bus<stm32g0_hal::pac::USB>;
 pub type CdcAcm = usbd_serial::CdcAcmClass<'static, UsbBus>;
@@ -180,7 +180,7 @@ impl BufferedCdcAcm {
 
                 self.write_buffer
                     [self.write_bytes_in_buffer..self.write_bytes_in_buffer + bytes_to_copy]
-                    .copy_from_slice(&buf[..bytes_to_copy]);
+                    .copy_from_slice(&bytes[..bytes_to_copy]);
                 self.write_bytes_in_buffer += bytes_to_copy;
                 bytes = &bytes[bytes_to_copy..];
 
@@ -331,8 +331,7 @@ enum PowerState {
     Battery,
 }
 
-static USB_ALLOCATOR: SafelyInitializedStatic<UsbBusAllocator<UsbBus>> =
-    SafelyInitializedStatic::new();
+static USB_ALLOCATOR: StaticCell<UsbBusAllocator<UsbBus>> = StaticCell::new();
 static USB_SERIAL: MutexWithSerialPort = Mutex::new(RefCell::new(None));
 static USB_DEVICE: MutexWithUsbDevice = Mutex::new(RefCell::new(None));
 static USB_READ_EVENT: Mailbox<()> = Mailbox::new();
@@ -410,7 +409,7 @@ fn stop_usb(cs: critical_section::CriticalSection<'_>) {
 }
 
 pub(super) fn serial_port(usb: UsbBus) -> UsbSerialPort {
-    let usb_bus = USB_ALLOCATOR.write(UsbBusAllocator::new(usb));
+    let usb_bus = USB_ALLOCATOR.init(UsbBusAllocator::new(usb));
     critical_section::with(|cs| {
         USB_SERIAL.replace(
             cs,

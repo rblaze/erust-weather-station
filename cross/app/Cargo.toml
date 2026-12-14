@@ -23,10 +23,14 @@ futures = { version = "0.3", default-features = false }
 once_cell = { version = "1", default-features = false, features = [
     "critical-section",
 ] }
+portable-atomic = { version = "1", default-features = false, features = [
+    "critical-section",
+] }
 rtt-target = "0.6"
 scopeguard = { version = "1", default-features = false }
 sensirion = { git = "https://github.com/rblaze/erust-sensirion.git" }
 # sensirion = { path = "../erust-sensirion/" }
+static_cell = "2"
 stm32g0-hal = { git = "https://github.com/rblaze/erust-stm32g0-hal.git", features = [
     "stm32g0b1",
 ] }
