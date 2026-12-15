@@ -1,4 +1,4 @@
-use fugit::{KilohertzU64, TimerDuration, TimerInstant};
+use fugit::{KilohertzU64, MonotonicInstant, TimerDuration};
 use futures::{Future, FutureExt, select_biased};
 
 // TODO: check if it is possible to import LSI_FREQ from HAL
@@ -6,7 +6,7 @@ const LSI_FREQ: KilohertzU64 = KilohertzU64::kHz(32);
 const TIMER_FREQ: u64 = LSI_FREQ.to_Hz() / 128;
 
 pub type TimerTicks = u64;
-pub type Instant = TimerInstant<TimerTicks, TIMER_FREQ>;
+pub type Instant = MonotonicInstant<TimerTicks, 1, TIMER_FREQ>;
 pub type Duration = TimerDuration<TimerTicks, TIMER_FREQ>;
 
 /// Runs provided future with timeout.

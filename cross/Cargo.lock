@@ -187,22 +187,13 @@ dependencies = [
  "async-scheduler",
  "bq24259",
  "embedded-hal 1.0.0",
- "fugit 0.4.0",
+ "fugit",
  "futures",
  "lcd",
  "rtt-target",
  "sensirion",
  "sgp4x-gas-index-algorithm",
  "thiserror",
-]
-
-[[package]]
-name = "fugit"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04ae150b98ef345142101da0a0b4ccfcc577bc8f5b9778b852e9427c667654d3"
-dependencies = [
- "gcd",
 ]
 
 [[package]]
@@ -520,7 +511,7 @@ dependencies = [
  "cortex-m",
  "critical-section",
  "embedded-hal 1.0.0",
- "fugit 0.6.0",
+ "fugit",
  "paste",
  "stm32g0",
  "thiserror",
