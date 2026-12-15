@@ -19,14 +19,20 @@ pub struct Ticker {
 
 impl Ticker {
     const MAX_COUNTER: u16 = u16::MAX;
-    const CYCLE_LENGTH: TimerTicks = (Self::MAX_COUNTER as TimerTicks) + 1;
+    // With ArrMatch enabled at 0xFFFF, parking CMP at 0x8000 forces an interrupt at least once
+    // every 32,769 ticks (~131 s). That bound keeps 16-bit CNT deltas unambiguous across wraps.
+    const IDLE_CMP: u16 = 0x8000;
+    const MAX_SLEEP_TICKS: TimerTicks = 0x7FFF;
 
+    /// Initializes and starts `LPTIM2` as a free-running ~250 Hz monotonic timebase.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if called more than once.
     pub fn new(timer: LowPowerTimer<LPTIM2>, rcc: &mut Rcc) -> Self {
         debug_assert!(TIMER.get().is_none());
 
-        // Set largest prescaler and longest reload cycle.
-        // With LSI running at ~32KHz, this gives ~250 ticks per second and
-        // a cycle every 260 seconds.
+        // LSI (~32 kHz) divided by 128 yields ~250 ticks/s (4 ms/tick) and a ~262 s full period.
         let counter = timer
             .upcounter(
                 LptimClock::Lsi,
@@ -36,125 +42,122 @@ impl Ticker {
             )
             .disable();
 
-        // Enable compare-match interrupt.
+        // RM0444 §26.7.3 requires modifying LPTIM_IER while LPTIM is disabled.
+        // Enabling both events ensures the ISR never clears a disabled flag, which avoids the
+        // LPTIM interrupt latchup in ES0548.
         counter.listen(LptimEvent::CmpMatch);
+        counter.listen(LptimEvent::ArrMatch);
 
-        let systimer = TIMER.get_or_init(|| SystemTimer {
-            timer: counter.enable(),
-        });
+        let timer = counter.enable();
+        timer.set_cmp(Self::IDLE_CMP);
+
+        let systimer = TIMER.get_or_init(|| SystemTimer { timer });
 
         systimer.timer.start();
 
         Ticker { timer: systimer }
     }
 
-    fn unreliable_ticks_now(&self) -> (u32, u16) {
-        let current_cycle_ticks = self.timer.timer.counter();
-        let cycles = critical_section::with(|cs| TICKS.borrow(cs).get().num_full_cycles);
-
-        (cycles, current_cycle_ticks)
-    }
-
-    /// Gets current tick count in LPTIM ticks.
+    /// Returns the monotonic tick count in `LPTIM2` ticks.
     pub fn ticks_now(&self) -> TimerTicks {
-        // It is possible to for `num_full_cycles` to increment and counter wrap to zero
-        // while getting ticks count. Reading CNT is also unreliable unless two reads in
-        // the row return the same result. See RM0444 26.7.8
-        let (cycles, ticks) = loop {
-            let (first_cycles, first_ticks) = self.unreliable_ticks_now();
-            let (second_cycles, second_ticks) = self.unreliable_ticks_now();
-
-            if first_cycles == second_cycles && first_ticks == second_ticks {
-                break (first_cycles, first_ticks);
-            }
-            //            debug_rprintln!(
-            //                "LPTIM CNT read retry, {}:{} != {}:{}",
-            //                first_cycles,
-            //                first_ticks,
-            //                second_cycles,
-            //                second_ticks
-            //            );
-        };
-
-        cycles as u64 * Self::CYCLE_LENGTH + ticks as u64
+        critical_section::with(|cs| advance_ticks(&self.timer.timer, cs).0)
     }
 
-    /// Waits for the specified tick or next interrupt.
+    /// Sleeps until `tick` is reached or another enabled interrupt wakes the core.
+    ///
+    /// Returns immediately if `tick` has already passed. Long sleeps advance in steps of at
+    /// most `MAX_SLEEP_TICKS` so `TICKS` updates well before the 16-bit counter wraps.
     pub fn sleep_until(&self, cs: CriticalSection, tick: Option<Instant>) {
         let timer = &self.timer.timer;
+        let (now, cnt) = advance_ticks(timer, cs);
 
-        // Precondition: timer is enabled and CMP is set to the beginning of the next cycle.
-        debug_assert_eq!(timer.cmp(), 0);
-
-        let target_counter = if let Some(tick) = tick {
-            // This function is called from critical section, with interrupts disabled.
-            // If timer rolls over while in this function, interrupt is pending and will wakeup
-            // CPU immediatelly upon entering WFI. Next call to sleep_until() will calculate
-            // correct tick.
-            let target_tick = tick.as_ticks();
-            let target_cycle = target_tick / Self::CYCLE_LENGTH;
-            let current_cycle = TICKS.borrow(cs).get().num_full_cycles;
-            match target_cycle.cmp(&current_cycle.into()) {
-                core::cmp::Ordering::Less => {
-                    // Sleep requested to the moment in the past.
-                    debug_rprintln!("Wakeup time already passed");
-                    return;
-                }
-                core::cmp::Ordering::Equal => {
-                    // Wakeup during current cycle.
-                    // Set CMP to wakeup at the right moment.
-                    (target_tick % Self::CYCLE_LENGTH) as u16
-                }
-                core::cmp::Ordering::Greater => {
-                    // Wait until end of cycle, wakeup and retry.
-                    Self::MAX_COUNTER
-                }
+        let (desired_cmp, step_deadline) = if let Some(deadline) = tick {
+            let target_tick = deadline.as_ticks();
+            if target_tick <= now {
+                debug_rprintln!("Wakeup time already passed");
+                return;
             }
+
+            let sleep_ticks = (target_tick - now).min(Self::MAX_SLEEP_TICKS) as u16;
+            let target_cnt = cnt.wrapping_add(sleep_ticks);
+            // RM0444 §26.7.7 requires CMP < ARR (0xFFFF). ArrMatch already fires at 0xFFFF,
+            // so park CMP at IDLE_CMP when target_cnt lands on 0xFFFF.
+            let cmp = if target_cnt == Self::MAX_COUNTER {
+                Self::IDLE_CMP
+            } else {
+                target_cnt
+            };
+            (cmp, Some(now + TimerTicks::from(sleep_ticks)))
         } else {
-            // Sleep until event.
-            Self::MAX_COUNTER
+            (Self::IDLE_CMP, None)
         };
 
-        // If target counter is MAX_COUNTER, we can't set it because CMP must
-        // be less than ARR, so add one and get 0.
-        // If target counter is 0, it's already set properly.
-        if target_counter != 0 && target_counter != Self::MAX_COUNTER {
-            timer.set_cmp(target_counter);
+        if timer.cmp() != desired_cmp {
+            timer.set_cmp(desired_cmp);
+
+            // set_cmp() waits ~3–6 LSI cycles (~100–200 µs) to synchronize with the LPTIM clock.
+            // Re-check the counter once CMPOK confirms the comparator is active. Skip WFI if CNT
+            // already passed the step deadline.
+            if let Some(deadline) = step_deadline
+                && advance_ticks(timer, cs).0 >= deadline
+            {
+                return;
+            }
         }
 
-        // Check if the counter didn't run over our target already.
-        if timer.counter() < target_counter {
-            cortex_m::asm::wfi();
-        } else {
-            // It did run over, don't wait for interrupt.
-            // debug_rprintln!("overrun");
-        }
-
-        // Either we have interrupt pending or never called WFI.
-        // If there is an LPTIM event, it will be processed right
-        // after exiting critical section.
-        // Otherwise, reset CMP to zero.
-        if !timer.is_pending(LptimEvent::CmpMatch) && timer.cmp() != 0 {
-            timer.set_cmp(0);
-        }
+        cortex_m::asm::wfi();
     }
+}
+
+fn reliable_counter(timer: &LptimCounter<LPTIM2, Enabled>) -> u16 {
+    // RM0444 §26.7.8 requires two consecutive equal reads when LPTIM runs on an
+    // asynchronous clock such as LSI.
+    let mut prev = timer.counter();
+    loop {
+        let curr = timer.counter();
+        if curr == prev {
+            return curr;
+        }
+        prev = curr;
+    }
+}
+
+fn advance_ticks(timer: &LptimCounter<LPTIM2, Enabled>, cs: CriticalSection) -> (TimerTicks, u16) {
+    let cnt = reliable_counter(timer);
+    let cell = TICKS.borrow(cs);
+    let mut state = cell.get();
+    state.advance(cnt);
+    cell.set(state);
+    (state.total_ticks, cnt)
 }
 
 #[derive(Clone, Copy, Debug)]
 struct TickerState {
-    /// Number of times counter wrapped.
-    num_full_cycles: u32,
+    total_ticks: TimerTicks,
+    last_cnt: u16,
 }
 
-static TICKS: Mutex<Cell<TickerState>> = Mutex::new(Cell::new(TickerState { num_full_cycles: 0 }));
+impl TickerState {
+    fn advance(&mut self, cnt: u16) {
+        let elapsed = cnt.wrapping_sub(self.last_cnt);
+        self.total_ticks += TimerTicks::from(elapsed);
+        self.last_cnt = cnt;
+    }
+}
+
+static TICKS: Mutex<Cell<TickerState>> = Mutex::new(Cell::new(TickerState {
+    total_ticks: 0,
+    last_cnt: 0,
+}));
 
 #[derive(Debug)]
 struct SystemTimer {
     timer: LptimCounter<LPTIM2, Enabled>,
 }
-// CNT register is read-only after timer initialization.
-// Other registers are accessed either in the interrupt handler or in sleep_until()
-// during critical section.
+// SAFETY: LPTIM_CNT and LPTIM_ISR are read-only status registers. LPTIM_CMP is only accessed
+// during initialization or inside sleep_until() under a CriticalSection. LPTIM_ICR is a stateless
+// write-1-to-clear register; set_cmp() clears CMPOK under a CriticalSection, and TIM7_LPTIM2()
+// clears ARRM and CMPM.
 unsafe impl Sync for SystemTimer {}
 
 static TIMER: OnceCell<SystemTimer> = OnceCell::new();
@@ -166,34 +169,28 @@ fn TIM7_LPTIM2() {
         .expect("Interrupt from uninitialized timer")
         .timer;
 
-    if timer.is_pending(LptimEvent::CmpMatch) {
-        debug_assert!(!timer.is_pending(LptimEvent::CmpOk));
+    let arrm = timer.is_pending(LptimEvent::ArrMatch);
+    let cmpm = timer.is_pending(LptimEvent::CmpMatch);
 
-        // Clear compare interrupt.
-        timer.unpend(LptimEvent::CmpMatch);
-
-        // Set next cmp event to the start of the loop.
-        // sleep_until() will set it to the correct value.
-        if timer.cmp() != 0 {
-            timer.set_cmp(0);
-        }
-
-        // Check ARR last in the handler. Either it has happened and will be
-        // processed now, or the next interrupt will be generated when cnt
-        // reaches 0, even if it happens right now in the handler.
-        if timer.is_pending(LptimEvent::ArrMatch) {
-            debug_rprintln!("update event");
-
-            critical_section::with(|cs| {
-                TICKS.borrow(cs).update(|state| TickerState {
-                    num_full_cycles: state.num_full_cycles + 1,
-                });
-            });
-
-            // Clear update event
-            timer.unpend(LptimEvent::ArrMatch);
-        }
-    } else {
-        debug_rprintln!("LPTIM interrupt without compare event");
+    if !arrm && !cmpm {
+        debug_rprintln!("LPTIM interrupt without match event");
+        return;
     }
+
+    if arrm {
+        timer.unpend(LptimEvent::ArrMatch);
+    }
+    if cmpm {
+        timer.unpend(LptimEvent::CmpMatch);
+    }
+
+    critical_section::with(|cs| {
+        advance_ticks(timer, cs);
+    });
+
+    // Clearing flags via LPTIM_ICR takes ~2–3 LSI cycles (~62–94 µs) to propagate to
+    // LPTIM_ISR. Wait for the status bits to drop so the NVIC does not re-enter this ISR.
+    while (arrm && timer.is_pending(LptimEvent::ArrMatch))
+        || (cmpm && timer.is_pending(LptimEvent::CmpMatch))
+    {}
 }
