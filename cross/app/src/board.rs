@@ -1,6 +1,4 @@
 #![allow(unsafe_code)]
-use core::cell::RefCell;
-use core::marker::PhantomData;
 
 use embedded_hal::digital::{InputPin, OutputPin};
 use static_cell::StaticCell;
@@ -132,20 +130,46 @@ impl firmware::types::Watchdog for Watchdog {
     }
 }
 
-pub type Board = firmware::types::Board<
-    Error<I2cError>,
-    Joystick,
-    VBat,
-    DisplayPowerPin,
-    UsbSerialPort,
-    UsbPowerControl,
-    EventWaiter,
-    Watchdog,
-    I2cBus,
-    PwmPin<'static, TIM4, Channel1>,
-    PwmPin<'static, TIM4, Channel2>,
-    PwmPin<'static, TIM4, Channel3>,
->;
+pub struct Board {
+    joystick: Joystick,
+    vbat: VBat,
+    backlight: Backlight,
+    display_power: DisplayPowerPin,
+    usb_serial: UsbSerialPort,
+    usb_power: UsbPowerControl,
+    charger_event: EventWaiter,
+    i2c: I2cBus,
+    watchdog: Watchdog,
+}
+
+impl firmware::types::Board for Board {
+    type I2cError = I2cError;
+    type I2cBus = I2cBus;
+    type Joystick = Joystick;
+    type VBat = VBat;
+    type DisplayPower = DisplayPowerPin;
+    type UsbSerial = UsbSerialPort;
+    type UsbPower = UsbPowerControl;
+    type ChargerEvent = EventWaiter;
+    type Watchdog = Watchdog;
+    type RedPwm = PwmPin<'static, TIM4, Channel1>;
+    type GreenPwm = PwmPin<'static, TIM4, Channel2>;
+    type BluePwm = PwmPin<'static, TIM4, Channel3>;
+
+    fn split(self) -> firmware::types::BoardParts<Self> {
+        firmware::types::BoardParts {
+            joystick: self.joystick,
+            vbat: self.vbat,
+            backlight: self.backlight,
+            display_power: self.display_power,
+            usb_serial: self.usb_serial,
+            usb_power: self.usb_power,
+            charger_event: self.charger_event,
+            i2c: self.i2c,
+            watchdog: self.watchdog,
+        }
+    }
+}
 
 pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
     let _cp = CorePeripherals::take().ok_or(Error::AlreadyTaken)?;
@@ -270,9 +294,8 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
             usb_serial,
             usb_power: UsbPowerControl,
             charger_event: EventWaiter::new(&CHARGER_EVENT),
-            i2c: RefCell::new(i2c),
+            i2c,
             watchdog: Watchdog(iwdg),
-            _phantom: PhantomData,
         },
     ))
 }

@@ -1,8 +1,7 @@
-use core::cell::RefCell;
-use core::marker::PhantomData;
-
 use embedded_hal::i2c::I2c;
 use embedded_hal::pwm::SetDutyCycle;
+
+use crate::error::Error;
 
 pub trait EventWaiter {
     #[allow(async_fn_in_trait)]
@@ -31,9 +30,11 @@ pub trait VoltageReader {
     fn millivolts(&mut self) -> u16;
 }
 
-pub trait UsbSerial<Error> {
-    /// Synchronously writes to port as much as possible and does not block.
-    fn write(&self, buf: &[u8]) -> Result<usize, Error>;
+pub trait UsbSerial {
+    type Error;
+
+    /// Synchronously writes as much of `buf` as possible without blocking.
+    fn write(&self, buf: &[u8]) -> Result<usize, Self::Error>;
 }
 
 pub struct Backlight<R: SetDutyCycle, G: SetDutyCycle, B: SetDutyCycle> {
@@ -42,28 +43,33 @@ pub struct Backlight<R: SetDutyCycle, G: SetDutyCycle, B: SetDutyCycle> {
     pub blue: B,
 }
 
-pub struct Board<
-    E,
-    J: Joystick + EventWaiter,
-    V: VoltageReader,
-    D: OnOff,
-    U: UsbSerial<E>,
-    P: OnOff,
-    C: EventWaiter,
-    W: Watchdog,
-    I2cBus: I2c,
-    R: SetDutyCycle,
-    G: SetDutyCycle,
-    B: SetDutyCycle,
-> {
-    pub joystick: J,
-    pub vbat: V,
-    pub backlight: Backlight<R, G, B>,
-    pub display_power: D,
-    pub usb_serial: U,
-    pub usb_power: P,
-    pub charger_event: C,
-    pub i2c: RefCell<I2cBus>,
-    pub watchdog: W,
-    pub _phantom: PhantomData<E>,
+pub struct BoardParts<B: Board> {
+    pub joystick: B::Joystick,
+    pub vbat: B::VBat,
+    pub backlight: Backlight<B::RedPwm, B::GreenPwm, B::BluePwm>,
+    pub display_power: B::DisplayPower,
+    pub usb_serial: B::UsbSerial,
+    pub usb_power: B::UsbPower,
+    pub charger_event: B::ChargerEvent,
+    pub i2c: B::I2cBus,
+    pub watchdog: B::Watchdog,
+}
+
+/// Hardware abstraction over all peripherals required to run the firmware.
+pub trait Board: Sized {
+    type I2cError: embedded_hal::i2c::Error;
+    type I2cBus: I2c<Error = Self::I2cError>;
+    type Joystick: Joystick + EventWaiter;
+    type VBat: VoltageReader;
+    type DisplayPower: OnOff;
+    type UsbSerial: UsbSerial<Error: Into<Error<Self::I2cError>>>;
+    type UsbPower: OnOff;
+    type ChargerEvent: EventWaiter;
+    type Watchdog: Watchdog;
+    type RedPwm: SetDutyCycle<Error: Into<Error<Self::I2cError>>>;
+    type GreenPwm: SetDutyCycle<Error: Into<Error<Self::I2cError>>>;
+    type BluePwm: SetDutyCycle<Error: Into<Error<Self::I2cError>>>;
+
+    /// Consumes the board handle and returns its individual peripheral drivers.
+    fn split(self) -> BoardParts<Self>;
 }

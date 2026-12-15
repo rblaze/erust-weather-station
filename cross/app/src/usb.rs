@@ -306,8 +306,10 @@ impl UsbSerialPort {
     }
 }
 
-impl firmware::types::UsbSerial<Error<I2cError>> for UsbSerialPort {
-    fn write(&self, buf: &[u8]) -> Result<usize, Error<I2cError>> {
+impl firmware::types::UsbSerial for UsbSerialPort {
+    type Error = Error<I2cError>;
+
+    fn write(&self, buf: &[u8]) -> Result<usize, Self::Error> {
         if self.write_in_progress.replace(true) {
             return Err(Error::Busy);
         }

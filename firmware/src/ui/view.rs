@@ -29,12 +29,9 @@ impl<'a, I2cBus, DisplayPowerPin, R, G, B> View<'a, I2cBus, DisplayPowerPin, R, 
 where
     I2cBus: I2c,
     DisplayPowerPin: OnOff,
-    R: SetDutyCycle,
-    G: SetDutyCycle,
-    B: SetDutyCycle,
-    Error<I2cBus::Error>: core::convert::From<<R as embedded_hal::pwm::ErrorType>::Error>,
-    Error<I2cBus::Error>: core::convert::From<<G as embedded_hal::pwm::ErrorType>::Error>,
-    Error<I2cBus::Error>: core::convert::From<<B as embedded_hal::pwm::ErrorType>::Error>,
+    R: SetDutyCycle<Error: Into<Error<I2cBus::Error>>>,
+    G: SetDutyCycle<Error: Into<Error<I2cBus::Error>>>,
+    B: SetDutyCycle<Error: Into<Error<I2cBus::Error>>>,
 {
     pub fn new(
         display: Lcd<I2cBus>,
@@ -93,19 +90,46 @@ where
             debug_rprintln!("backlight {}%", state.backlight.brightness_pct);
             match state.backlight.brightness_pct {
                 0 => {
-                    self.backlight.red.set_duty_cycle_fully_off()?;
-                    self.backlight.green.set_duty_cycle_fully_off()?;
-                    self.backlight.blue.set_duty_cycle_fully_off()?;
+                    self.backlight
+                        .red
+                        .set_duty_cycle_fully_off()
+                        .map_err(Into::into)?;
+                    self.backlight
+                        .green
+                        .set_duty_cycle_fully_off()
+                        .map_err(Into::into)?;
+                    self.backlight
+                        .blue
+                        .set_duty_cycle_fully_off()
+                        .map_err(Into::into)?;
                 }
                 100 => {
-                    self.backlight.red.set_duty_cycle_fully_on()?;
-                    self.backlight.green.set_duty_cycle_fully_on()?;
-                    self.backlight.blue.set_duty_cycle_fully_on()?;
+                    self.backlight
+                        .red
+                        .set_duty_cycle_fully_on()
+                        .map_err(Into::into)?;
+                    self.backlight
+                        .green
+                        .set_duty_cycle_fully_on()
+                        .map_err(Into::into)?;
+                    self.backlight
+                        .blue
+                        .set_duty_cycle_fully_on()
+                        .map_err(Into::into)?;
                 }
                 pct => {
-                    self.backlight.red.set_duty_cycle_percent(pct)?;
-                    self.backlight.green.set_duty_cycle_percent(pct)?;
-                    self.backlight.blue.set_duty_cycle_percent(pct)?;
+                    self.backlight
+                        .red
+                        .set_duty_cycle_percent(pct)
+                        .map_err(Into::into)?;
+                    self.backlight
+                        .green
+                        .set_duty_cycle_percent(pct)
+                        .map_err(Into::into)?;
+                    self.backlight
+                        .blue
+                        .set_duty_cycle_percent(pct)
+                        .map_err(Into::into)?;
                 }
             }
         }

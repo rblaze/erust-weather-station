@@ -53,7 +53,7 @@ pub async fn task<I2cBus, UsbSerialPort>(
 ) -> Result<(), Error<I2cBus::Error>>
 where
     I2cBus: I2c,
-    UsbSerialPort: UsbSerial<Error<I2cBus::Error>>,
+    UsbSerialPort: UsbSerial<Error: Into<Error<I2cBus::Error>>>,
 {
     // Reset sensor.
     co2_sensor.stop_periodic_measurement()?;
@@ -117,7 +117,7 @@ where
             // Send data to USB serial port
             let mut buf = PrintBuf::<128>::new();
             write!(buf, "{}\r\n", co2_measurement)?;
-            serial.write(buf.as_slice())?;
+            serial.write(buf.as_slice()).map_err(Into::into)?;
         }
     }
 }
