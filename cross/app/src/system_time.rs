@@ -17,7 +17,13 @@ pub struct Ticker {
     timer: &'static SystemTimer,
 }
 
+const _: () = assert!(
+    (stm32g0_hal::rcc::LSI_FREQ.to_Hz() as u64) / (1 << (Ticker::PRESCALER as u32))
+        == firmware::time::TIMER_FREQ,
+);
+
 impl Ticker {
+    const PRESCALER: LptimPrescaler = LptimPrescaler::Div128;
     const MAX_COUNTER: u16 = u16::MAX;
     // With ArrMatch enabled at 0xFFFF, parking CMP at 0x8000 forces an interrupt at least once
     // every 32,769 ticks (~131 s). That bound keeps 16-bit CNT deltas unambiguous across wraps.
@@ -34,12 +40,7 @@ impl Ticker {
 
         // LSI (~32 kHz) divided by 128 yields ~250 ticks/s (4 ms/tick) and a ~262 s full period.
         let counter = timer
-            .upcounter(
-                LptimClock::Lsi,
-                LptimPrescaler::Div128,
-                Self::MAX_COUNTER,
-                rcc,
-            )
+            .upcounter(LptimClock::Lsi, Self::PRESCALER, Self::MAX_COUNTER, rcc)
             .disable();
 
         // RM0444 §26.7.3 requires modifying LPTIM_IER while LPTIM is disabled.
