@@ -5,7 +5,7 @@ use static_cell::StaticCell;
 use stm32g0_hal::adc::{Adc, AdcExt};
 use stm32g0_hal::exti::{Event, ExtiExt};
 use stm32g0_hal::gpio::gpiob::{PB2, PB9, PB10, PB11, PB12, PB13, PB14, PB15};
-use stm32g0_hal::gpio::{Analog, GpioExt, Input, PullUp, PushPull, SignalEdge};
+use stm32g0_hal::gpio::{Analog, GpioExt, Input, PinState, PullUp, PushPull, SignalEdge};
 use stm32g0_hal::i2c::{self, I2c, I2cExt};
 use stm32g0_hal::iwdg::{Iwdg, IwdgPrescaler};
 use stm32g0_hal::pac::{CorePeripherals, Peripherals};
@@ -189,13 +189,9 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
     let clocks = Config::sysclk_hsi(Prescaler::Div1).enable_lsi();
     let mut rcc = dp.RCC.constrain(clocks);
 
-    let gpioa = dp.GPIOA.split(&mut rcc);
-    let _pa10 = gpioa.pa10.into_push_pull_output();
-    let _pa15 = gpioa.pa15.into_push_pull_output();
     let gpiob = dp.GPIOB.split(&mut rcc);
 
-    let mut pwrctl = gpiob.pb0.into_push_pull_output();
-    pwrctl.set_high()?;
+    let _pwrctl = gpiob.pb0.into_push_pull_output_in_state(PinState::High);
 
     let backlight_pwm = BACKLIGHT_PWM.init(dp.TIM4.constrain().pwm(0, u16::MAX, &mut rcc));
     let mut adc = dp.ADC.constrain(&mut rcc);
@@ -211,10 +207,8 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
         button: gpiob.pb10.into_pullup_input(),
     };
 
-    let i2c_sda = gpiob.pb4.into_open_drain_output();
-    let i2c_scl = gpiob.pb3.into_open_drain_output();
     let config = i2c::Config::from_cubemx(true, 0, 0x00503D58);
-    let i2c = dp.I2C3.constrain(i2c_sda, i2c_scl, &config, &mut rcc);
+    let i2c = dp.I2C3.constrain(gpiob.pb4, gpiob.pb3, &config, &mut rcc);
 
     let system_timer = dp.LPTIM2.constrain();
     let ticker = Ticker::new(system_timer, &mut rcc);
@@ -291,7 +285,9 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
                 green: backlight_pwm.bind_pin(gpiob.pb7.into_alternate()),
                 blue: backlight_pwm.bind_pin(gpiob.pb8.into_alternate()),
             },
-            display_power: DisplayPowerPin::new(gpiob.pb9.into_push_pull_output()),
+            display_power: DisplayPowerPin::new(
+                gpiob.pb9.into_push_pull_output_in_state(PinState::High),
+            ),
             usb_serial,
             usb_power: UsbPowerControl,
             charger_event: EventWaiter::new(&CHARGER_EVENT),
