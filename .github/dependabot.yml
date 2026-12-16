@@ -6,9 +6,8 @@
 version: 2
 updates:
   - package-ecosystem: "cargo" # See documentation for possible values
-    directories:  # Location of package manifests
-      - "/cross/app"
-      - "/firmware"
+    directories:  # Location of workspace manifests and Cargo.lock files
       - "/"
+      - "/cross"
     schedule:
       interval: "weekly"

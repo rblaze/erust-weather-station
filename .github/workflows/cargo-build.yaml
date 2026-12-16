@@ -8,6 +8,45 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: "Check Cargo.lock consistency across workspaces"
+        run: |
+          python3 -c '
+          import sys, tomllib
+
+          def semver_track(version):
+              major, minor, patch = version.split("-")[0].split("+")[0].split(".")
+              if major != "0":
+                  return major
+              if minor != "0":
+                  return f"0.{minor}"
+              return f"0.0.{patch}"
+
+          def packages(path):
+              with open(path, "rb") as f:
+                  data = tomllib.load(f)
+              by_track = {}
+              for pkg in data.get("package", []):
+                  key = (pkg["name"], semver_track(pkg["version"]))
+                  by_track.setdefault(key, set()).add(
+                      (pkg["version"], pkg.get("source", ""))
+                  )
+              return by_track
+
+          root = packages("Cargo.lock")
+          cross = packages("cross/Cargo.lock")
+          mismatches = [
+              (key, sorted(root[key]), sorted(cross[key]))
+              for key in sorted(root.keys() & cross.keys())
+              if root[key] != cross[key]
+          ]
+          if mismatches:
+              for (name, track), r_ver, c_ver in mismatches:
+                  print(
+                      f"Lockfile mismatch for {name} ({track}): Cargo.lock={r_ver} vs cross/Cargo.lock={c_ver}",
+                      file=sys.stderr,
+                  )
+              sys.exit(1)
+          '
       - name: "Install toolchain"
         run: rustup toolchain install stable --profile minimal -c rustfmt,clippy -t thumbv6m-none-eabi
       - name: "Install libraries and gcc-arm"
@@ -17,15 +56,15 @@ jobs:
       - name: "Check formatting in root"
         run: cargo fmt --all --check
       - name: "Run clippy for debug build in root"
-        run: cargo clippy --no-deps -- -D warnings
+        run: cargo clippy --locked --no-deps -- -D warnings
       - name: "Run clippy for release build in root"
-        run: cargo clippy --release --no-deps -- -D warnings
+        run: cargo clippy --locked --release --no-deps -- -D warnings
       - name: "Check formatting in cross"
         run: cd cross && cargo fmt --all --check
       - name: "Run clippy for debug build in cross"
-        run: cd cross && cargo clippy --no-deps -- -D warnings
+        run: cd cross && cargo clippy --locked --no-deps -- -D warnings
       - name: "Run clippy for release build in cross"
-        run: cd cross && cargo clippy --release --no-deps -- -D warnings
+        run: cd cross && cargo clippy --locked --release --no-deps -- -D warnings
 
   build:
     name: "Debug and release builds"
@@ -39,8 +78,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install libclang-dev llvm-dev gcc-arm-none-eabi
       - name: "Run tests"
-        run: cargo test
+        run: cargo test --locked
       - name: "Debug build"
-        run: cd cross/app && cargo build
+        run: cd cross/app && cargo build --locked
       - name: "Release build"
-        run: cd cross/app && cargo build --release
+        run: cd cross/app && cargo build --locked --release
