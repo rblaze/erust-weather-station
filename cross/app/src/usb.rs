@@ -59,6 +59,7 @@ struct BufferedCdcAcm {
     read_bytes_in_buffer: usize,
     write_buffer: [u8; CDC_MAX_PACKET_SIZE],
     write_bytes_in_buffer: usize,
+    need_zlp: bool,
 }
 
 impl BufferedCdcAcm {
@@ -70,7 +71,19 @@ impl BufferedCdcAcm {
             read_bytes_in_buffer: 0,
             write_buffer: [0; CDC_MAX_PACKET_SIZE],
             write_bytes_in_buffer: 0,
+            need_zlp: false,
         }
+    }
+
+    fn clear_tx(&mut self) {
+        self.write_bytes_in_buffer = 0;
+        self.need_zlp = false;
+    }
+
+    fn clear(&mut self) {
+        self.read_offset = 0;
+        self.read_bytes_in_buffer = 0;
+        self.clear_tx();
     }
 
     /// Reads data to internal buffer and pauses the endpoint until buffer is consumed.
@@ -108,25 +121,54 @@ impl BufferedCdcAcm {
         result
     }
 
-    /// Writes data from internal buffer to endpoint.
+    /// Flushes buffered TX bytes (or a trailing ZLP after a 64-byte packet) to the IN endpoint.
     fn poll_write(&mut self) -> Result<(), usbd_serial::UsbError> {
         if self.write_bytes_in_buffer == 0 {
-            // Do not return Ok: it means internal buffer was freed.
-            return Err(usbd_serial::UsbError::WouldBlock);
+            if !self.need_zlp {
+                // Do not return Ok: Ok signals that buffered TX space was just freed.
+                return Err(usbd_serial::UsbError::WouldBlock);
+            }
+
+            return match self.cdcacm.write_packet(&[]) {
+                Ok(_) => {
+                    self.need_zlp = false;
+                    Ok(())
+                }
+                Err(usbd_serial::UsbError::WouldBlock) => Err(usbd_serial::UsbError::WouldBlock),
+                Err(err) => {
+                    self.need_zlp = false;
+                    Err(err)
+                }
+            };
         }
 
         let bytes_to_write = self.write_bytes_in_buffer;
-        let bytes_written = self
+        match self
             .cdcacm
-            .write_packet(&self.write_buffer[..bytes_to_write])?;
-
-        // Clear the buffer regardless of overruns.
-        self.write_bytes_in_buffer = 0;
-        if bytes_written != bytes_to_write {
-            return Err(usbd_serial::UsbError::BufferOverflow);
+            .write_packet(&self.write_buffer[..bytes_to_write])
+        {
+            Ok(bytes_written) => {
+                if bytes_written < bytes_to_write {
+                    self.write_buffer
+                        .copy_within(bytes_written..bytes_to_write, 0);
+                    self.write_bytes_in_buffer = bytes_to_write - bytes_written;
+                    self.need_zlp = false;
+                } else {
+                    self.write_bytes_in_buffer = 0;
+                    // USB bulk transfers only complete on the host when terminated by a packet
+                    // shorter than max_packet_size, so schedule a ZLP after full-size packets.
+                    self.need_zlp = bytes_written == CDC_MAX_PACKET_SIZE;
+                }
+                Ok(())
+            }
+            Err(usbd_serial::UsbError::WouldBlock) => Err(usbd_serial::UsbError::WouldBlock),
+            Err(err) => {
+                // Drop buffered bytes if the endpoint is disabled or stalled so stale data
+                // cannot wedge future writes.
+                self.clear_tx();
+                Err(err)
+            }
         }
-
-        Ok(())
     }
 
     /// Reads data from internal buffer.
@@ -148,56 +190,31 @@ impl BufferedCdcAcm {
         bytes_to_copy
     }
 
-    /// Writes data to the internal buffer.
+    /// Buffers and transmits as many bytes from `buf` as possible without blocking.
     fn write(&mut self, buf: &[u8]) -> usize {
-        if self.write_bytes_in_buffer > 0 {
-            // Write operation in progress, just append to buffer as much as we can.
-            let bytes_to_copy = buf
-                .len()
-                .min(self.write_buffer.len() - self.write_bytes_in_buffer);
+        // Flush any pending packet first in case the IN endpoint became ready without an ISR.
+        let _ = self.poll_write();
 
-            if bytes_to_copy != 0 {
-                self.write_buffer
-                    [self.write_bytes_in_buffer..self.write_bytes_in_buffer + bytes_to_copy]
-                    .copy_from_slice(&buf[..bytes_to_copy]);
-                self.write_bytes_in_buffer += bytes_to_copy;
+        let mut remaining = buf;
+        while !remaining.is_empty() {
+            let free = self.write_buffer.len() - self.write_bytes_in_buffer;
+            if free == 0 {
+                break;
             }
 
-            debug_rprintln!(
-                "ser write {} + {} of {}",
-                self.write_bytes_in_buffer,
-                bytes_to_copy,
-                buf.len()
-            );
+            let bytes_to_copy = remaining.len().min(free);
+            self.write_buffer
+                [self.write_bytes_in_buffer..self.write_bytes_in_buffer + bytes_to_copy]
+                .copy_from_slice(&remaining[..bytes_to_copy]);
+            self.write_bytes_in_buffer += bytes_to_copy;
+            remaining = &remaining[bytes_to_copy..];
 
-            bytes_to_copy
-        } else {
-            // If the buffer is empty, our first write and poll_write() can clear it again,
-            // so we need to repeat the send.
-            let mut bytes = buf;
-            while !bytes.is_empty() && self.write_bytes_in_buffer == 0 {
-                let bytes_to_copy = bytes.len().min(self.write_buffer.len());
-
-                self.write_buffer
-                    [self.write_bytes_in_buffer..self.write_bytes_in_buffer + bytes_to_copy]
-                    .copy_from_slice(&bytes[..bytes_to_copy]);
-                self.write_bytes_in_buffer += bytes_to_copy;
-                bytes = &bytes[bytes_to_copy..];
-
-                // Poke the USB device to send the data.
-                let _ = self.poll_write();
+            if self.poll_write().is_err() {
+                break;
             }
-
-            let bytes_sent = buf.len() - bytes.len();
-            debug_rprintln!(
-                "ser write {} ({}) of {}",
-                bytes_sent,
-                self.write_bytes_in_buffer,
-                buf.len()
-            );
-
-            bytes_sent
         }
+
+        buf.len() - remaining.len()
     }
 
     /// Sets NACK on the rx endpoint
@@ -279,6 +296,25 @@ impl UsbSerialPort {
         Ok(bytes_read)
     }
 
+    fn write_chunk(&self, buf: &[u8]) -> Result<usize, Error<I2cError>> {
+        critical_section::with(|cs| {
+            if !USB_RUNNING.borrow(cs).get() {
+                return Some(0);
+            }
+            let usb_device_ref = self.bus.borrow_ref(cs);
+            let mut serial_ref = self.port.borrow_ref_mut(cs);
+            let (usb_device, serial) = usb_device_ref.as_ref().zip(serial_ref.as_mut())?;
+
+            if usb_device.state() != UsbDeviceState::Configured {
+                serial.clear_tx();
+                return Some(0);
+            }
+
+            Some(serial.write(buf))
+        })
+        .ok_or(Error::Uninitialized)
+    }
+
     #[allow(unused)]
     pub async fn async_write(&self, buf: &[u8]) -> Result<usize, Error<I2cError>> {
         if self.write_in_progress.replace(true) {
@@ -290,17 +326,7 @@ impl UsbSerialPort {
 
         let mut bytes = buf;
         while !bytes.is_empty() {
-            let bytes_written = critical_section::with(|cs| {
-                if !USB_RUNNING.borrow(cs).get() {
-                    return Some(0);
-                }
-                self.port
-                    .borrow_ref_mut(cs)
-                    .as_mut()
-                    .map(|serial| serial.write(bytes))
-            })
-            .ok_or(Error::Uninitialized)?;
-
+            let bytes_written = self.write_chunk(bytes)?;
             bytes = &bytes[bytes_written..];
 
             if !bytes.is_empty() {
@@ -323,16 +349,7 @@ impl firmware::types::UsbSerial for UsbSerialPort {
             self.write_in_progress.set(false);
         }
 
-        critical_section::with(|cs| {
-            if !USB_RUNNING.borrow(cs).get() {
-                return Some(0);
-            }
-            self.port
-                .borrow_ref_mut(cs)
-                .as_mut()
-                .map(|serial| serial.write(buf))
-        })
-        .ok_or(Error::Uninitialized)
+        self.write_chunk(buf)
     }
 }
 
@@ -367,7 +384,7 @@ fn UCPD1_UCPD2_USB() {
             .zip(serial_ref.as_mut())
             .expect("USB interrupt with uninitialized USB device");
 
-        let was_suspended = usb_device.state() == UsbDeviceState::Suspend;
+        let prev_state = usb_device.state();
         if usb_device.poll(&mut [&mut serial.cdcacm]) {
             match serial.poll_read(usb_device.bus()) {
                 Ok(_) => {
@@ -393,14 +410,24 @@ fn UCPD1_UCPD2_USB() {
             }
         }
 
-        if usb_device.state() == UsbDeviceState::Suspend {
+        let new_state = usb_device.state();
+        if prev_state != UsbDeviceState::Configured && new_state == UsbDeviceState::Configured {
+            USB_WRITE_EVENT.post(());
+        } else if matches!(
+            new_state,
+            UsbDeviceState::Default | UsbDeviceState::Addressed
+        ) {
+            serial.clear_tx();
+        }
+
+        if new_state == UsbDeviceState::Suspend {
             // If USB is suspended and we are on battery power, shutdown USB
             if USB_POWER.borrow(cs).get() == PowerState::Battery {
                 drop(usb_device_ref);
                 drop(serial_ref);
 
                 stop_usb(cs);
-            } else if was_suspended {
+            } else if prev_state == UsbDeviceState::Suspend {
                 // usb-device ignores PollResult::Suspend when already in UsbDeviceState::Suspend
                 // without calling bus.suspend(). Re-assert SUSPEN if power_up() cleared it so
                 // SUSPM does not re-fire every 3 ms on a charger without USB SOF traffic.
@@ -444,6 +471,9 @@ fn stop_usb(cs: critical_section::CriticalSection<'_>) {
         let bus = borrow.as_ref().unwrap().bus();
         bus.disable_interrupts();
         bus.power_down();
+    }
+    if let Some(serial) = USB_SERIAL.borrow_ref_mut(cs).as_mut() {
+        serial.clear();
     }
     NVIC::unpend(Interrupt::UCPD1_UCPD2_USB);
 
