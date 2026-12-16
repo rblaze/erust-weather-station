@@ -7,7 +7,7 @@ use sgp4x_gas_index_algorithm::{FixedVocAlgorithm, VocTuning};
 
 use crate::error::Error;
 use crate::station_data::StationData;
-use crate::time::{Duration, now, sleep};
+use crate::time::{Duration, MicrosDuration, now, sleep, sleep_at_least};
 use crate::types::UsbSerial;
 
 #[derive(Debug, Clone, Copy)]
@@ -55,9 +55,9 @@ where
     I2cBus: I2c,
     UsbSerialPort: UsbSerial<Error: Into<Error<I2cBus::Error>>>,
 {
-    // Reset sensor.
+    // Reset sensor (SCD4x requires >= 1000 ms power-up and >= 500 ms stop_periodic_measurement).
     co2_sensor.stop_periodic_measurement()?;
-    sleep(Duration::from_secs(1)).await;
+    sleep_at_least(MicrosDuration::from_secs(1)).await;
 
     debug_rprintln!("SCD4x serial {}", co2_sensor.get_serial_number()?);
     debug_rprintln!("SCD4x type {}", co2_sensor.get_sensor_variant()?);
@@ -66,7 +66,8 @@ where
     voc_sensor.start_self_test()?;
     co2_sensor.start_self_test()?;
 
-    sleep(Duration::from_millis(350)).await;
+    // SGP40 `measure_test` max execution time is 320 ms.
+    sleep_at_least(MicrosDuration::from_millis(320)).await;
     let voc_self_test_result = voc_sensor.read_self_test_result()?;
     debug_rprintln!(
         "SGP40 self test {}",
@@ -77,7 +78,8 @@ where
         }
     );
 
-    sleep(Duration::from_secs(10)).await;
+    // SCD4x `perform_self_test` max execution time is 10 s.
+    sleep_at_least(MicrosDuration::from_secs(10)).await;
     let co2_self_test_result = co2_sensor.read_self_test_result()?;
     debug_rprintln!(
         "SCD4x self test {}",
@@ -105,7 +107,8 @@ where
                 co2_measurement.humidity_raw,
                 co2_measurement.temp_raw,
             )?;
-            sleep(Duration::from_millis(30)).await;
+            // SGP40 `measure_raw` max execution time is 30 ms.
+            sleep_at_least(MicrosDuration::from_millis(30)).await;
             let voc_measurement = voc_sensor.read_measure_raw_signal_result()?;
             let voc_index = voc_alg.process(voc_measurement);
             debug_rprintln!("VOC index: {:?}, raw {}", voc_index, voc_measurement);

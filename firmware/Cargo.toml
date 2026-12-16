@@ -19,3 +19,6 @@ sensirion = { git = "https://github.com/rblaze/erust-sensirion.git" }
 # sensirion = { path = "../erust-sensirion/" }
 sgp4x-gas-index-algorithm = { version = "0.1", default-features = false }
 thiserror = { version = "2", default-features = false }
+
+[dev-dependencies]
+critical-section = { version = "1", features = ["std"] }

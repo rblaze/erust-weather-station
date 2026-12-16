@@ -1,10 +1,16 @@
 use embedded_hal::i2c::I2c;
-use lcd::hd44780::*;
+use lcd::hd44780::{
+    BlinkState, BusWidth, CursorState, DisplayHeight, DisplayState, FontHeight, ShiftMode,
+    TextDirection, clear_screen, display_on_off, entry_mode_set, set_ddram_address,
+};
 use lcd::screen::Screen;
-use lcd::st7036::*;
+use lcd::st7036::{
+    Bias, BiasFixedBit, BoosterState, DEFAULT_CONTRAST, DEFAULT_V0_AMPLIFIED_RATIO, FollowerState,
+    IconState, bias_set, contrast_set, follower_control, function_set, power_icon_contrast_set,
+};
 
 use crate::error::{Error, I2cError};
-use crate::time::{Duration, sleep};
+use crate::time::{MicrosDuration, sleep_at_least};
 
 enum TransactionMode {
     Command = 0b0000_0000,
@@ -44,6 +50,8 @@ impl core::fmt::Write for LineBuffer {
     }
 }
 
+const INIT_DELAY: MicrosDuration = MicrosDuration::from_millis(2);
+
 pub struct Lcd<I2cBus> {
     i2c: I2cBus,
 }
@@ -54,11 +62,38 @@ impl<I2cBus: I2c> Lcd<I2cBus> {
     }
 
     pub async fn reset(&mut self) -> Result<(), Error<I2cBus::Error>> {
-        self.send_commands(INIT_SEQUENCE[0])?;
-        sleep(Duration::from_ticks(1)).await;
-        self.send_commands(INIT_SEQUENCE[1])?;
-        sleep(Duration::from_ticks(1)).await;
-        self.send_commands(INIT_SEQUENCE[2])?;
+        self.send_command(function_set(
+            BusWidth::EightBits,
+            DisplayHeight::TwoLines,
+            FontHeight::Normal,
+            0,
+        ))?;
+        sleep_at_least(INIT_DELAY).await;
+
+        self.send_command(function_set(
+            BusWidth::EightBits,
+            DisplayHeight::TwoLines,
+            FontHeight::Normal,
+            1,
+        ))?;
+        sleep_at_least(INIT_DELAY).await;
+
+        self.send_commands(&[
+            bias_set(Bias::Set1_5, BiasFixedBit::OtherDisplay),
+            contrast_set(DEFAULT_CONTRAST),
+            power_icon_contrast_set(IconState::On, BoosterState::On, DEFAULT_CONTRAST),
+            follower_control(FollowerState::On, DEFAULT_V0_AMPLIFIED_RATIO),
+            display_on_off(DisplayState::On, CursorState::Off, BlinkState::Off),
+            clear_screen(),
+        ])?;
+        // ST7036 Clear Display takes up to 1.08-1.52 ms; wait before sending Entry Mode Set.
+        sleep_at_least(INIT_DELAY).await;
+
+        self.send_command(entry_mode_set(
+            TextDirection::LeftToRight,
+            ShiftMode::CursorShift,
+        ))?;
+        sleep_at_least(INIT_DELAY).await;
         Ok(())
     }
 
@@ -124,24 +159,44 @@ impl<I2cBus: I2c> Screen<WIDTH, HEIGHT, I2cError<I2cBus::Error>> for Lcd<I2cBus>
 #[cfg(test)]
 mod tests {
     use core::convert::Infallible;
+    use core::pin::pin;
+
+    use async_scheduler::executor::{Environment, LocalExecutor};
     use embedded_hal::i2c::{ErrorType, Operation};
+    use lcd::st7036::INIT_SEQUENCE;
+
+    use crate::time::min_delay;
+    use crate::time::tests::SimEnv;
 
     use super::*;
 
-    struct MockI2c {
-        writes: [[u8; WIDTH + 1]; 4],
-        lens: [usize; 4],
-        addrs: [u8; 4],
+    const MAX_MOCK_WRITES: usize = 12;
+
+    struct MockI2c<'a> {
+        writes: [[u8; WIDTH + 1]; MAX_MOCK_WRITES],
+        lens: [usize; MAX_MOCK_WRITES],
+        addrs: [u8; MAX_MOCK_WRITES],
+        timestamps: [i64; MAX_MOCK_WRITES],
         count: usize,
+        env: Option<&'a SimEnv>,
     }
 
-    impl MockI2c {
+    impl<'a> MockI2c<'a> {
         fn new() -> Self {
             Self {
-                writes: [[0; WIDTH + 1]; 4],
-                lens: [0; 4],
-                addrs: [0; 4],
+                writes: [[0; WIDTH + 1]; MAX_MOCK_WRITES],
+                lens: [0; MAX_MOCK_WRITES],
+                addrs: [0; MAX_MOCK_WRITES],
+                timestamps: [0; MAX_MOCK_WRITES],
                 count: 0,
+                env: None,
+            }
+        }
+
+        fn with_env(env: &'a SimEnv) -> Self {
+            Self {
+                env: Some(env),
+                ..Self::new()
             }
         }
 
@@ -150,11 +205,11 @@ mod tests {
         }
     }
 
-    impl ErrorType for MockI2c {
+    impl ErrorType for MockI2c<'_> {
         type Error = Infallible;
     }
 
-    impl I2c for MockI2c {
+    impl I2c for MockI2c<'_> {
         fn transaction(
             &mut self,
             address: u8,
@@ -165,11 +220,59 @@ mod tests {
                     self.addrs[self.count] = address;
                     self.lens[self.count] = bytes.len();
                     self.writes[self.count][..bytes.len()].copy_from_slice(bytes);
+                    self.timestamps[self.count] = self.env.map_or(0, |e| e.ticks().ticks());
                     self.count += 1;
                 }
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn reset_emits_st7036_init_commands_with_guaranteed_delays() {
+        let env = SimEnv::default();
+        let mut lcd = Lcd::new(MockI2c::with_env(&env));
+        let mut res = Ok(());
+        LocalExecutor::new(&env).run([pin!(async {
+            res = lcd.reset().await;
+        })]);
+        res.unwrap();
+
+        let expected_cmds = [
+            INIT_SEQUENCE[0][0],
+            INIT_SEQUENCE[1][0],
+            INIT_SEQUENCE[2][0],
+            INIT_SEQUENCE[2][1],
+            INIT_SEQUENCE[2][2],
+            INIT_SEQUENCE[2][3],
+            INIT_SEQUENCE[2][4],
+            INIT_SEQUENCE[2][5],
+            INIT_SEQUENCE[2][6],
+        ];
+        assert_eq!(lcd.i2c.count, expected_cmds.len());
+        for (i, &cmd) in expected_cmds.iter().enumerate() {
+            assert_eq!(lcd.i2c.addrs[i], I2C_ADDR);
+            assert_eq!(lcd.i2c.transaction_bytes(i), &[0x00, cmd]);
+        }
+
+        let step = min_delay(INIT_DELAY).as_ticks() as i64;
+        assert_eq!(step, 2);
+        // Delays follow function_set(0), function_set(1), clear_screen(), and entry_mode_set().
+        assert_eq!(
+            lcd.i2c.timestamps[..9],
+            [
+                0,
+                step,
+                2 * step,
+                2 * step,
+                2 * step,
+                2 * step,
+                2 * step,
+                2 * step,
+                3 * step
+            ],
+        );
+        assert_eq!(env.ticks().ticks(), 4 * step);
     }
 
     #[test]

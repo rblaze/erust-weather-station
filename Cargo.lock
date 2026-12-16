@@ -83,6 +83,7 @@ version = "0.1.0"
 dependencies = [
  "async-scheduler",
  "bq24259",
+ "critical-section",
  "embedded-hal",
  "embedded-hal-bus",
  "fugit",

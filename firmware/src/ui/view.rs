@@ -9,7 +9,7 @@ use rtt_target::debug_rprintln;
 use crate::error::Error;
 use crate::screen::Lcd;
 use crate::station_data::{SensorData, StationData};
-use crate::time::{Duration, Instant, now, sleep};
+use crate::time::{Instant, MicrosDuration, now, sleep_at_least};
 use crate::types::{Backlight, OnOff};
 
 use super::state::{DisplayData, DisplayPage, DisplayState, Power};
@@ -75,7 +75,7 @@ where
             if state.power == Power::On {
                 // Turn on display
                 self.power_pin.on();
-                sleep(Duration::from_millis(200)).await;
+                sleep_at_least(MicrosDuration::from_millis(200)).await;
                 self.display.reset().await?;
                 update_display = true;
             } else {
