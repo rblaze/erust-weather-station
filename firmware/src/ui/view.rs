@@ -1,11 +1,9 @@
-use core::fmt::Write;
 use core::pin::pin;
 
 use bq24259::registers::Chrg;
 use embedded_hal::i2c::I2c;
 use embedded_hal::pwm::SetDutyCycle;
 use futures::{FutureExt, select_biased};
-use lcd::screen::Screen;
 use rtt_target::debug_rprintln;
 
 use crate::error::Error;
@@ -150,61 +148,63 @@ where
             return Ok(());
         }
 
-        self.display.cls()?;
-        sleep(Duration::from_millis(5)).await;
-
         match self.current_state.page {
             DisplayPage::AirData => self.show_air_data(&data.sensor_data()).await,
-            DisplayPage::BatteryStatus => self.show_battery_status(&data.sensor_data()).await,
-            DisplayPage::ChargerStatus => self.show_charger_status(&data.sensor_data()).await,
+            DisplayPage::BatteryStatus => self.show_battery_status(&data.sensor_data()),
+            DisplayPage::ChargerStatus => self.show_charger_status(&data.sensor_data()),
             DisplayPage::History(timestamp) => self.show_history(data, timestamp).await,
         }
     }
 
     async fn show_air_data(&mut self, data: &SensorData) -> Result<(), Error<I2cBus::Error>> {
-        self.display.set_output_line(0)?;
-        write!(
-            self.display,
-            "{} ppm {:.0}\u{df}C {:.0}% RH",
-            data.co2_ppm, data.temp_celsius, data.humidity_percent
+        self.display.write_line(
+            0,
+            format_args!(
+                "{} ppm {:.0}\u{df}C {:.0}% RH",
+                data.co2_ppm, data.temp_celsius, data.humidity_percent
+            ),
         )?;
-
-        self.display.set_output_line(1)?;
-        match data.voc_index {
-            Some(voc_index) => write!(self.display, "VOC {}", voc_index)?,
-            None => write!(self.display, "no VOC")?,
-        }
 
         let uptime_secs = now().await.duration_since_epoch().as_secs();
-        write!(self.display, " up {}", uptime_secs)?;
+        match data.voc_index {
+            Some(voc_index) => self
+                .display
+                .write_line(1, format_args!("VOC {} up {}", voc_index, uptime_secs))?,
+            None => self
+                .display
+                .write_line(1, format_args!("no VOC up {}", uptime_secs))?,
+        }
 
         Ok(())
     }
 
-    async fn show_battery_status(&mut self, data: &SensorData) -> Result<(), Error<I2cBus::Error>> {
-        self.display.set_output_line(0)?;
-        write!(self.display, "{:?}", data.charger_status.chrg())?;
-        self.display.set_output_line(1)?;
-        write!(
-            self.display,
-            "vbat {}.{:02}V",
-            data.battery_millivolts / 1000,
-            data.battery_millivolts % 1000 / 10
+    fn show_battery_status(&mut self, data: &SensorData) -> Result<(), Error<I2cBus::Error>> {
+        self.display
+            .write_line(0, format_args!("{:?}", data.charger_status.chrg()))?;
+        self.display.write_line(
+            1,
+            format_args!(
+                "vbat {}.{:02}V",
+                data.battery_millivolts / 1000,
+                data.battery_millivolts % 1000 / 10
+            ),
         )?;
 
         Ok(())
     }
 
-    async fn show_charger_status(&mut self, data: &SensorData) -> Result<(), Error<I2cBus::Error>> {
-        self.display.set_output_line(0)?;
-        write!(self.display, "status {:08b}", u8::from(data.charger_status))?;
+    fn show_charger_status(&mut self, data: &SensorData) -> Result<(), Error<I2cBus::Error>> {
+        self.display.write_line(
+            0,
+            format_args!("status {:08b}", u8::from(data.charger_status)),
+        )?;
 
         let fault_bits = u8::from(data.charger_faults);
-        self.display.set_output_line(1)?;
         if fault_bits == 0 {
-            write!(self.display, "no faults")?;
+            self.display.write_line(1, format_args!("no faults"))?;
         } else {
-            write!(self.display, "faults {:08b}", fault_bits)?;
+            self.display
+                .write_line(1, format_args!("faults {:08b}", fault_bits))?;
         }
 
         Ok(())
@@ -215,7 +215,6 @@ where
         data: &StationData,
         timestamp: Instant,
     ) -> Result<(), Error<I2cBus::Error>> {
-        self.display.set_output_line(0)?;
         match data.get_history_at(timestamp) {
             Some(entry) => {
                 let age = now().await.checked_duration_since(entry.timestamp);
@@ -228,26 +227,30 @@ where
                         ""
                     };
 
-                write!(
-                    self.display,
-                    "{}m: {}vbat {}.{:02}V",
-                    age.map_or(999999, |age| age.as_minutes()),
-                    power_symbol,
-                    entry.snapshot.battery_millivolts / 1000,
-                    entry.snapshot.battery_millivolts % 1000 / 10
+                self.display.write_line(
+                    0,
+                    format_args!(
+                        "{}m: {}vbat {}.{:02}V",
+                        age.map_or(999999, |age| age.as_minutes()),
+                        power_symbol,
+                        entry.snapshot.battery_millivolts / 1000,
+                        entry.snapshot.battery_millivolts % 1000 / 10
+                    ),
                 )?;
 
-                self.display.set_output_line(1)?;
-                write!(
-                    self.display,
-                    "{} ppm {:.0}\u{df}C {:.0}% RH",
-                    entry.snapshot.co2_ppm,
-                    entry.snapshot.temp_celsius,
-                    entry.snapshot.humidity_percent
+                self.display.write_line(
+                    1,
+                    format_args!(
+                        "{} ppm {:.0}\u{df}C {:.0}% RH",
+                        entry.snapshot.co2_ppm,
+                        entry.snapshot.temp_celsius,
+                        entry.snapshot.humidity_percent
+                    ),
                 )?;
             }
             None => {
-                write!(self.display, "end of history")?;
+                self.display.write_line(0, format_args!("end of history"))?;
+                self.display.clear_line(1)?;
             }
         }
 
