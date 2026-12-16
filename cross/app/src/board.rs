@@ -266,7 +266,8 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
     exti.listen(Event::Gpio15);
     exti.listen(Event::LpTim2);
 
-    let usb_serial = super::usb::serial_port(dp.USB.constrain(dp.CRS, &mut rcc));
+    let usb = dp.USB.constrain(dp.CRS, &mut rcc);
+    let usb_serial = super::usb::serial_port(usb, rcc);
 
     unsafe {
         NVIC::unmask(Interrupt::TIM7_LPTIM2);

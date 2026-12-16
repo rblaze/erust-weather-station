@@ -1,4 +1,3 @@
-#![allow(unsafe_code)]
 use core::cell::{Cell, RefCell};
 
 use async_scheduler::sync::mailbox::Mailbox;
@@ -6,9 +5,10 @@ use critical_section::Mutex;
 use rtt_target::debug_rprintln;
 use scopeguard::defer;
 use static_cell::StaticCell;
-use stm32g0_hal::pac::interrupt;
+use stm32g0_hal::pac::{CRS, Interrupt, NVIC, USB, interrupt};
+use stm32g0_hal::rcc::{Rcc, ResetEnable};
 use usb_device::LangID;
-use usb_device::bus::UsbBusAllocator;
+use usb_device::bus::{UsbBus as _, UsbBusAllocator};
 use usb_device::device::{
     StringDescriptors, UsbDevice, UsbDeviceBuilder, UsbDeviceState, UsbVidPid,
 };
@@ -255,6 +255,9 @@ impl UsbSerialPort {
 
         let bytes_read = loop {
             let read_result = critical_section::with(|cs| {
+                if !USB_RUNNING.borrow(cs).get() {
+                    return None;
+                }
                 let mut usb_device_ref = self.bus.borrow_ref_mut(cs);
                 let mut serial_ref = self.port.borrow_ref_mut(cs);
 
@@ -288,6 +291,9 @@ impl UsbSerialPort {
         let mut bytes = buf;
         while !bytes.is_empty() {
             let bytes_written = critical_section::with(|cs| {
+                if !USB_RUNNING.borrow(cs).get() {
+                    return Some(0);
+                }
                 self.port
                     .borrow_ref_mut(cs)
                     .as_mut()
@@ -318,6 +324,9 @@ impl firmware::types::UsbSerial for UsbSerialPort {
         }
 
         critical_section::with(|cs| {
+            if !USB_RUNNING.borrow(cs).get() {
+                return Some(0);
+            }
             self.port
                 .borrow_ref_mut(cs)
                 .as_mut()
@@ -334,16 +343,22 @@ enum PowerState {
 }
 
 static USB_ALLOCATOR: StaticCell<UsbBusAllocator<UsbBus>> = StaticCell::new();
+static USB_RCC: Mutex<RefCell<Option<Rcc>>> = Mutex::new(RefCell::new(None));
 static USB_SERIAL: MutexWithSerialPort = Mutex::new(RefCell::new(None));
 static USB_DEVICE: MutexWithUsbDevice = Mutex::new(RefCell::new(None));
 static USB_READ_EVENT: Mailbox<()> = Mailbox::new();
 static USB_WRITE_EVENT: Mailbox<()> = Mailbox::new();
 static USB_POWER: MutexWithPowerState = Mutex::new(Cell::new(PowerState::Battery));
+static USB_RUNNING: Mutex<Cell<bool>> = Mutex::new(Cell::new(false));
 
 #[interrupt]
 fn UCPD1_UCPD2_USB() {
     debug_rprintln!("USB interrupt");
     critical_section::with(|cs| {
+        if !USB_RUNNING.borrow(cs).get() {
+            return;
+        }
+
         let mut usb_device_ref = USB_DEVICE.borrow_ref_mut(cs);
         let mut serial_ref = USB_SERIAL.borrow_ref_mut(cs);
 
@@ -352,6 +367,7 @@ fn UCPD1_UCPD2_USB() {
             .zip(serial_ref.as_mut())
             .expect("USB interrupt with uninitialized USB device");
 
+        let was_suspended = usb_device.state() == UsbDeviceState::Suspend;
         if usb_device.poll(&mut [&mut serial.cdcacm]) {
             match serial.poll_read(usb_device.bus()) {
                 Ok(_) => {
@@ -384,35 +400,66 @@ fn UCPD1_UCPD2_USB() {
                 drop(serial_ref);
 
                 stop_usb(cs);
+            } else if was_suspended {
+                // usb-device ignores PollResult::Suspend when already in UsbDeviceState::Suspend
+                // without calling bus.suspend(). Re-assert SUSPEN if power_up() cleared it so
+                // SUSPM does not re-fire every 3 ms on a charger without USB SOF traffic.
+                usb_device.bus().suspend();
             }
         }
     });
 }
 
 fn start_usb(cs: critical_section::CriticalSection<'_>) {
+    if USB_RUNNING.borrow(cs).replace(true) {
+        return;
+    }
     debug_rprintln!("starting USB");
-    // TODO: turn on clock and peripheral
+
+    {
+        let mut rcc_ref = USB_RCC.borrow_ref_mut(cs);
+        let rcc = rcc_ref.as_mut().expect("USB RCC not initialized");
+        rcc.enable_hsi48();
+        CRS::enable(rcc);
+        USB::enable(rcc);
+    }
+    // Allow APB clock gating to take effect before accessing USB registers.
+    cortex_m::asm::dsb();
 
     let borrow = USB_DEVICE.borrow_ref(cs);
     let bus = borrow.as_ref().unwrap().bus();
     bus.power_up();
     bus.enable_interrupts();
+    USB_WRITE_EVENT.post(());
 }
 
 fn stop_usb(cs: critical_section::CriticalSection<'_>) {
+    if !USB_RUNNING.borrow(cs).replace(false) {
+        return;
+    }
     debug_rprintln!("shutting down USB");
 
-    let borrow = USB_DEVICE.borrow_ref(cs);
-    let bus = borrow.as_ref().unwrap().bus();
-    bus.disable_interrupts();
-    bus.power_down();
+    {
+        let borrow = USB_DEVICE.borrow_ref(cs);
+        let bus = borrow.as_ref().unwrap().bus();
+        bus.disable_interrupts();
+        bus.power_down();
+    }
+    NVIC::unpend(Interrupt::UCPD1_UCPD2_USB);
 
-    // TODO: turn off USB clock and peripheral
+    let mut rcc_ref = USB_RCC.borrow_ref_mut(cs);
+    let rcc = rcc_ref.as_mut().expect("USB RCC not initialized");
+    // RM0444 §5.2.3 keeps HSI48 forced on in hardware while USBSEL selects HSI48 and USB is
+    // enabled, so gate USB and CRS peripheral clocks before disabling HSI48.
+    USB::disable(rcc);
+    CRS::disable(rcc);
+    rcc.disable_hsi48();
 }
 
-pub(super) fn serial_port(usb: UsbBus) -> UsbSerialPort {
+pub(super) fn serial_port(usb: UsbBus, rcc: Rcc) -> UsbSerialPort {
     let usb_bus = USB_ALLOCATOR.init(UsbBusAllocator::new(usb));
     critical_section::with(|cs| {
+        USB_RCC.replace(cs, Some(rcc));
         USB_SERIAL.replace(
             cs,
             Some(BufferedCdcAcm::new(usbd_serial::CdcAcmClass::new(
@@ -435,6 +482,10 @@ pub(super) fn serial_port(usb: UsbBus) -> UsbSerialPort {
                     .build(),
             ),
         );
+        // UsbDeviceBuilder::build() powers up the transceiver and DP pull-up. Shut USB down so
+        // hardware matches the initial PowerState::Battery state until Charger::task checks PG.
+        USB_RUNNING.borrow(cs).set(true);
+        stop_usb(cs);
     });
 
     UsbSerialPort::new(&USB_SERIAL, &USB_DEVICE, &USB_READ_EVENT, &USB_WRITE_EVENT)
