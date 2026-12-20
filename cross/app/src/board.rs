@@ -78,6 +78,9 @@ impl VBat {
 
 impl firmware::types::VoltageReader for VBat {
     fn millivolts(&mut self) -> u16 {
+        // Refresh cached VDDA/VREF+ via VREFINT so VBat stays accurate if
+        // VDD droops near regulator dropout as the battery discharges.
+        self.adc.read_vref();
         let adc_mv = self.adc.read_voltage(&mut self.vbat);
         let battery_mv = adc_mv as u32 * Self::VBAT_NUMERATOR / Self::VBAT_DENOMINATOR;
         battery_mv as u16
