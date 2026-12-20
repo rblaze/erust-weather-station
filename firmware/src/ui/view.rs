@@ -9,13 +9,16 @@ use rtt_target::debug_rprintln;
 use crate::error::Error;
 use crate::screen::Lcd;
 use crate::station_data::{SensorData, StationData};
-use crate::time::{Instant, MicrosDuration, now, sleep_at_least};
+use crate::time::{Duration, Instant, MicrosDuration, now, sleep, sleep_at_least};
 use crate::types::{Backlight, OnOff};
 
 use super::state::{DisplayData, DisplayPage, DisplayState, Power};
 
+const DISPLAY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 pub struct View<'a, I2cBus, DisplayPowerPin, R: SetDutyCycle, G: SetDutyCycle, B: SetDutyCycle> {
     current_state: DisplayState,
+    needs_display_reset: bool,
     display: Lcd<I2cBus>,
     power_pin: DisplayPowerPin,
     backlight: Backlight<R, G, B>,
@@ -40,6 +43,7 @@ where
     ) -> Self {
         Self {
             current_state: DisplayState::default(),
+            needs_display_reset: false,
             display,
             power_pin,
             backlight,
@@ -50,96 +54,135 @@ where
 
     pub async fn task(&mut self) -> Result<(), Error<I2cBus::Error>> {
         loop {
+            let should_retry_display =
+                self.current_state.power == Power::On && self.needs_display_reset;
             let state_waiter = pin!(self.state.wait_for_update());
             let data_waiter = pin!(self.data.wait_for_update());
+            let retry_waiter = pin!(async {
+                if should_retry_display {
+                    sleep(DISPLAY_RETRY_INTERVAL).await;
+                } else {
+                    core::future::pending::<()>().await;
+                }
+            });
 
             select_biased! {
                 v = state_waiter.fuse() => {
                     match v? {
-                        Some(new_state) => self.update_state(&new_state).await?,
-                        None => self.update_display(self.data).await?,
+                        Some(new_state) => self.update_state(&new_state).await,
+                        None => self.refresh_display().await,
                     }
                 },
                 v = data_waiter.fuse() => {
                     v?;
-                    self.update_display(self.data).await?;
+                    self.refresh_display().await;
+                },
+                () = retry_waiter.fuse() => {
+                    self.refresh_display().await;
                 },
             }
         }
     }
 
-    async fn update_state(&mut self, state: &DisplayState) -> Result<(), Error<I2cBus::Error>> {
-        let mut update_display = self.current_state.page != state.page;
+    async fn update_state(&mut self, state: &DisplayState) {
+        let mut should_redraw = self.current_state.page != state.page;
 
         if state.power != self.current_state.power {
             if state.power == Power::On {
-                // Turn on display
                 self.power_pin.on();
                 sleep_at_least(MicrosDuration::from_millis(200)).await;
-                self.display.reset().await?;
-                update_display = true;
+                self.needs_display_reset = true;
+                should_redraw = true;
             } else {
-                // Turn off display
                 self.power_pin.off();
+                self.needs_display_reset = false;
             }
         }
 
         if state.backlight != self.current_state.backlight {
             debug_rprintln!("backlight {}%", state.backlight.brightness_pct);
-            match state.backlight.brightness_pct {
-                0 => {
-                    self.backlight
-                        .red
-                        .set_duty_cycle_fully_off()
-                        .map_err(Into::into)?;
-                    self.backlight
-                        .green
-                        .set_duty_cycle_fully_off()
-                        .map_err(Into::into)?;
-                    self.backlight
-                        .blue
-                        .set_duty_cycle_fully_off()
-                        .map_err(Into::into)?;
-                }
-                100 => {
-                    self.backlight
-                        .red
-                        .set_duty_cycle_fully_on()
-                        .map_err(Into::into)?;
-                    self.backlight
-                        .green
-                        .set_duty_cycle_fully_on()
-                        .map_err(Into::into)?;
-                    self.backlight
-                        .blue
-                        .set_duty_cycle_fully_on()
-                        .map_err(Into::into)?;
-                }
-                pct => {
-                    self.backlight
-                        .red
-                        .set_duty_cycle_percent(pct)
-                        .map_err(Into::into)?;
-                    self.backlight
-                        .green
-                        .set_duty_cycle_percent(pct)
-                        .map_err(Into::into)?;
-                    self.backlight
-                        .blue
-                        .set_duty_cycle_percent(pct)
-                        .map_err(Into::into)?;
-                }
+            if let Err(err) = self.set_backlight(state.backlight.brightness_pct) {
+                debug_rprintln!("backlight error: {:?}", err);
             }
         }
 
-        // Update current_state: update_display() uses it.
+        // Record the new UI state before talking to the LCD so transient I2C errors do not
+        // desynchronize power or page tracking.
         self.current_state = *state;
 
-        if update_display {
-            self.update_display(self.data).await?;
+        if should_redraw || self.needs_display_reset {
+            self.refresh_display().await;
+        }
+    }
+
+    fn set_backlight(&mut self, brightness_pct: u8) -> Result<(), Error<I2cBus::Error>> {
+        match brightness_pct {
+            0 => {
+                self.backlight
+                    .red
+                    .set_duty_cycle_fully_off()
+                    .map_err(Into::into)?;
+                self.backlight
+                    .green
+                    .set_duty_cycle_fully_off()
+                    .map_err(Into::into)?;
+                self.backlight
+                    .blue
+                    .set_duty_cycle_fully_off()
+                    .map_err(Into::into)?;
+            }
+            100 => {
+                self.backlight
+                    .red
+                    .set_duty_cycle_fully_on()
+                    .map_err(Into::into)?;
+                self.backlight
+                    .green
+                    .set_duty_cycle_fully_on()
+                    .map_err(Into::into)?;
+                self.backlight
+                    .blue
+                    .set_duty_cycle_fully_on()
+                    .map_err(Into::into)?;
+            }
+            pct => {
+                self.backlight
+                    .red
+                    .set_duty_cycle_percent(pct)
+                    .map_err(Into::into)?;
+                self.backlight
+                    .green
+                    .set_duty_cycle_percent(pct)
+                    .map_err(Into::into)?;
+                self.backlight
+                    .blue
+                    .set_duty_cycle_percent(pct)
+                    .map_err(Into::into)?;
+            }
         }
 
         Ok(())
+    }
+
+    async fn refresh_display(&mut self) {
+        if self.current_state.power == Power::Off {
+            return;
+        }
+
+        if self.needs_display_reset {
+            if let Err(err) = self.display.reset().await {
+                debug_rprintln!("LCD reset error: {:?}", err);
+                return;
+            }
+            self.needs_display_reset = false;
+        }
+
+        if let Err(err) = self.update_display(self.data).await {
+            debug_rprintln!("LCD update error: {:?}", err);
+            // Re-run ST7036 initialization on the next refresh in case a bus glitch or
+            // brownout corrupted the controller configuration.
+            self.needs_display_reset = true;
+        }
     }
 
     async fn update_display(&mut self, data: &StationData) -> Result<(), Error<I2cBus::Error>> {
