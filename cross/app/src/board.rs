@@ -1,10 +1,10 @@
 #![allow(unsafe_code)]
 
-use embedded_hal::digital::{InputPin, OutputPin};
+use embedded_hal::digital::InputPin;
 use stm32g0_hal::adc::{Adc, AdcExt};
 use stm32g0_hal::exti::{Event, ExtiExt};
-use stm32g0_hal::gpio::gpiob::{PB2, PB6, PB7, PB8, PB9, PB10, PB11, PB12, PB13, PB14, PB15};
-use stm32g0_hal::gpio::{Analog, GpioExt, Input, PinState, PullUp, PushPull, SignalEdge};
+use stm32g0_hal::gpio::gpiob::{PB2, PB6, PB7, PB8, PB10, PB11, PB12, PB13, PB14, PB15};
+use stm32g0_hal::gpio::{Analog, GpioExt, Input, PinState, PullUp, SignalEdge};
 use stm32g0_hal::i2c::{self, I2c, I2cExt};
 use stm32g0_hal::iwdg::{self, Iwdg, IwdgExt, IwdgPrescaler};
 use stm32g0_hal::pac::{CorePeripherals, Peripherals};
@@ -93,24 +93,6 @@ pub type Backlight = firmware::types::Backlight<
     PwmPin<TIM4, Channel3, PB8<Analog>>,
 >;
 
-pub struct DisplayPowerPin(PB9<stm32g0_hal::gpio::Output<PushPull>>);
-
-impl DisplayPowerPin {
-    fn new(pin: PB9<stm32g0_hal::gpio::Output<PushPull>>) -> Self {
-        Self(pin)
-    }
-}
-
-impl firmware::types::OnOff for DisplayPowerPin {
-    fn on(&mut self) {
-        self.0.set_low().expect("use into_ok()");
-    }
-
-    fn off(&mut self) {
-        self.0.set_high().expect("use into_ok()");
-    }
-}
-
 pub struct EventWaiter(&'static async_scheduler::sync::mailbox::Mailbox<()>);
 
 impl EventWaiter {
@@ -137,7 +119,6 @@ pub struct Board {
     joystick: Joystick,
     vbat: VBat,
     backlight: Backlight,
-    display_power: DisplayPowerPin,
     usb_serial: UsbSerialPort,
     usb_power: UsbPowerControl,
     charger_event: EventWaiter,
@@ -150,7 +131,6 @@ impl firmware::types::Board for Board {
     type I2cBus = I2cBus;
     type Joystick = Joystick;
     type VBat = VBat;
-    type DisplayPower = DisplayPowerPin;
     type UsbSerial = UsbSerialPort;
     type UsbPower = UsbPowerControl;
     type ChargerEvent = EventWaiter;
@@ -164,7 +144,6 @@ impl firmware::types::Board for Board {
             joystick: self.joystick,
             vbat: self.vbat,
             backlight: self.backlight,
-            display_power: self.display_power,
             usb_serial: self.usb_serial,
             usb_power: self.usb_power,
             charger_event: self.charger_event,
@@ -208,6 +187,9 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
     let gpiob = dp.GPIOB.split(&mut rcc);
 
     let _pwrctl = gpiob.pb0.into_push_pull_output_in_state(PinState::High);
+    // Keep LCD VDD permanently enabled (PB9 drives an active-low P-MOSFET) before configuring
+    // I2C3 so the shared I2C pull-ups never back-power an unpowered ST7036 through ESD diodes.
+    let _lcd_power = gpiob.pb9.into_push_pull_output_in_state(PinState::Low);
 
     let pwm_channels = dp.TIM4.constrain().pwm(0, u16::MAX, &mut rcc);
     let mut adc = dp.ADC.constrain(&mut rcc);
@@ -292,9 +274,6 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
                 green: pwm_channels.ch2.bind_pin(gpiob.pb7),
                 blue: pwm_channels.ch3.bind_pin(gpiob.pb8),
             },
-            display_power: DisplayPowerPin::new(
-                gpiob.pb9.into_push_pull_output_in_state(PinState::High),
-            ),
             usb_serial,
             usb_power: UsbPowerControl,
             charger_event: EventWaiter::new(&CHARGER_EVENT),

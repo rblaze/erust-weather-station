@@ -42,13 +42,7 @@ pub fn run<E: Environment, B: Board>(env: &E, board: B) -> ! {
     screen_state.set_display_power(Power::On);
 
     let lcd = Lcd::new(RefCellDevice::new(&i2c));
-    let mut lcd_view = View::new(
-        lcd,
-        parts.backlight,
-        parts.display_power,
-        &screen_state,
-        &station_data,
-    );
+    let mut lcd_view = View::new(lcd, parts.backlight, &screen_state, &station_data);
 
     let charger_device = BQ24259::new(RefCellDevice::new(&i2c));
     let mut charger = Charger::new(

@@ -51,6 +51,7 @@ impl core::fmt::Write for LineBuffer {
 }
 
 const INIT_DELAY: MicrosDuration = MicrosDuration::from_millis(2);
+const FOLLOWER_STABILIZE_DELAY: MicrosDuration = MicrosDuration::from_millis(200);
 
 pub struct Lcd<I2cBus> {
     i2c: I2cBus,
@@ -83,6 +84,12 @@ impl<I2cBus: I2c> Lcd<I2cBus> {
             contrast_set(DEFAULT_CONTRAST),
             power_icon_contrast_set(IconState::On, BoosterState::On, DEFAULT_CONTRAST),
             follower_control(FollowerState::On, DEFAULT_V0_AMPLIFIED_RATIO),
+        ])?;
+        // ST7036 requires >= 200 ms after enabling the charge pump and V0 follower before
+        // turning the display on.
+        sleep_at_least(FOLLOWER_STABILIZE_DELAY).await;
+
+        self.send_commands(&[
             display_on_off(DisplayState::On, CursorState::Off, BlinkState::Off),
             clear_screen(),
         ])?;
@@ -93,6 +100,28 @@ impl<I2cBus: I2c> Lcd<I2cBus> {
             TextDirection::LeftToRight,
             ShiftMode::CursorShift,
         ))?;
+        sleep_at_least(INIT_DELAY).await;
+        Ok(())
+    }
+
+    /// Powers down the ST7036 analog rails over I2C while LCD VDD remains energized.
+    ///
+    /// Selects instruction table 1, blanks segment drivers, and disables the internal V0
+    /// follower and voltage booster so the shared I2C pull-ups cannot back-power the chip.
+    pub async fn power_down(&mut self) -> Result<(), Error<I2cBus::Error>> {
+        self.send_command(function_set(
+            BusWidth::EightBits,
+            DisplayHeight::TwoLines,
+            FontHeight::Normal,
+            1,
+        ))?;
+        sleep_at_least(INIT_DELAY).await;
+
+        self.send_commands(&[
+            display_on_off(DisplayState::Off, CursorState::Off, BlinkState::Off),
+            follower_control(FollowerState::Off, 0),
+            power_icon_contrast_set(IconState::Off, BoosterState::Off, DEFAULT_CONTRAST),
+        ])?;
         sleep_at_least(INIT_DELAY).await;
         Ok(())
     }
@@ -256,8 +285,11 @@ mod tests {
         }
 
         let step = min_delay(INIT_DELAY).as_ticks() as i64;
+        let stabilize = min_delay(FOLLOWER_STABILIZE_DELAY).as_ticks() as i64;
         assert_eq!(step, 2);
-        // Delays follow function_set(0), function_set(1), clear_screen(), and entry_mode_set().
+        assert_eq!(stabilize, 56);
+        // Delays follow function_set(0), function_set(1), follower_control(On), clear_screen(),
+        // and entry_mode_set().
         assert_eq!(
             lcd.i2c.timestamps[..9],
             [
@@ -267,12 +299,44 @@ mod tests {
                 2 * step,
                 2 * step,
                 2 * step,
-                2 * step,
-                2 * step,
-                3 * step
+                2 * step + stabilize,
+                2 * step + stabilize,
+                3 * step + stabilize,
             ],
         );
-        assert_eq!(env.ticks().ticks(), 4 * step);
+        assert_eq!(env.ticks().ticks(), 4 * step + stabilize);
+    }
+
+    #[test]
+    fn power_down_disables_display_follower_and_booster() {
+        let env = SimEnv::default();
+        let mut lcd = Lcd::new(MockI2c::with_env(&env));
+        let mut res = Ok(());
+        LocalExecutor::new(&env).run([pin!(async {
+            res = lcd.power_down().await;
+        })]);
+        res.unwrap();
+
+        let expected_cmds = [
+            function_set(
+                BusWidth::EightBits,
+                DisplayHeight::TwoLines,
+                FontHeight::Normal,
+                1,
+            ),
+            display_on_off(DisplayState::Off, CursorState::Off, BlinkState::Off),
+            follower_control(FollowerState::Off, 0),
+            power_icon_contrast_set(IconState::Off, BoosterState::Off, DEFAULT_CONTRAST),
+        ];
+        assert_eq!(lcd.i2c.count, expected_cmds.len());
+        for (i, &cmd) in expected_cmds.iter().enumerate() {
+            assert_eq!(lcd.i2c.addrs[i], I2C_ADDR);
+            assert_eq!(lcd.i2c.transaction_bytes(i), &[0x00, cmd]);
+        }
+
+        let step = min_delay(INIT_DELAY).as_ticks() as i64;
+        assert_eq!(lcd.i2c.timestamps[..4], [0, step, step, step]);
+        assert_eq!(env.ticks().ticks(), 2 * step);
     }
 
     #[test]

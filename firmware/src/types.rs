@@ -47,7 +47,6 @@ pub struct BoardParts<B: Board> {
     pub joystick: B::Joystick,
     pub vbat: B::VBat,
     pub backlight: Backlight<B::RedPwm, B::GreenPwm, B::BluePwm>,
-    pub display_power: B::DisplayPower,
     pub usb_serial: B::UsbSerial,
     pub usb_power: B::UsbPower,
     pub charger_event: B::ChargerEvent,
@@ -61,7 +60,6 @@ pub trait Board: Sized {
     type I2cBus: I2c<Error = Self::I2cError>;
     type Joystick: Joystick + EventWaiter;
     type VBat: VoltageReader;
-    type DisplayPower: OnOff;
     type UsbSerial: UsbSerial<Error: Into<Error<Self::I2cError>>>;
     type UsbPower: OnOff;
     type ChargerEvent: EventWaiter;
