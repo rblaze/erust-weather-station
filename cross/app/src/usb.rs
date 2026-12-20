@@ -450,8 +450,6 @@ fn start_usb(cs: critical_section::CriticalSection<'_>) {
         CRS::enable(rcc);
         USB::enable(rcc);
     }
-    // Allow APB clock gating to take effect before accessing USB registers.
-    cortex_m::asm::dsb();
 
     let borrow = USB_DEVICE.borrow_ref(cs);
     let bus = borrow.as_ref().unwrap().bus();

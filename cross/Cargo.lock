@@ -356,16 +356,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d5439c4ad607c3c23abf66de8c8bf57ba8adcd1f129e699851a6e43935d339d"
 
 [[package]]
-name = "once_cell"
-version = "1.21.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-dependencies = [
- "critical-section",
- "portable-atomic",
-]
-
-[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -473,9 +463,9 @@ checksum = "bf62444e34104d3076e5bd4bde2da4356d3f3251380b4d6a6e50a3120656b26a"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "stable_deref_trait"
@@ -506,7 +496,7 @@ dependencies = [
 [[package]]
 name = "stm32g0-hal"
 version = "0.2.1"
-source = "git+https://github.com/rblaze/erust-stm32g0-hal.git#1dbedd0069c3a419fb8ffd0b91883fe63c4739c9"
+source = "git+https://github.com/rblaze/erust-stm32g0-hal.git#6877f4a8f4ee1be49b7e5332e0060525cd0edcf5"
 dependencies = [
  "bitfield 0.19.5",
  "cortex-m",
@@ -626,7 +616,6 @@ dependencies = [
  "critical-section",
  "embedded-hal 1.0.0",
  "firmware",
- "once_cell",
  "portable-atomic",
  "rtt-target",
  "scopeguard",

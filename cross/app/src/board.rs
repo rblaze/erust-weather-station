@@ -1,19 +1,19 @@
 #![allow(unsafe_code)]
 
 use embedded_hal::digital::{InputPin, OutputPin};
-use static_cell::StaticCell;
 use stm32g0_hal::adc::{Adc, AdcExt};
 use stm32g0_hal::exti::{Event, ExtiExt};
-use stm32g0_hal::gpio::gpiob::{PB2, PB9, PB10, PB11, PB12, PB13, PB14, PB15};
+use stm32g0_hal::gpio::gpiob::{PB2, PB6, PB7, PB8, PB9, PB10, PB11, PB12, PB13, PB14, PB15};
 use stm32g0_hal::gpio::{Analog, GpioExt, Input, PinState, PullUp, PushPull, SignalEdge};
 use stm32g0_hal::i2c::{self, I2c, I2cExt};
-use stm32g0_hal::iwdg::{Iwdg, IwdgPrescaler};
+use stm32g0_hal::iwdg::{self, Iwdg, IwdgExt, IwdgPrescaler};
 use stm32g0_hal::pac::{CorePeripherals, Peripherals};
-use stm32g0_hal::pac::{EXTI, I2C3, NVIC, TIM4};
+use stm32g0_hal::pac::{EXTI, I2C3, NVIC, SYSCFG, TIM4};
 use stm32g0_hal::pac::{Interrupt, interrupt};
-use stm32g0_hal::rcc::RccExt;
+use stm32g0_hal::pwr::PwrExt;
 use stm32g0_hal::rcc::config::{Config, Prescaler};
-use stm32g0_hal::timer::{Channel1, Channel2, Channel3, LptimExt, Pwm, PwmPin, TimerExt};
+use stm32g0_hal::rcc::{RccExt, ResetEnable};
+use stm32g0_hal::timer::{Channel1, Channel2, Channel3, LptimExt, PwmPin, TimerExt};
 use stm32g0_hal::usb::UsbExt;
 
 use firmware::error::Error;
@@ -85,9 +85,9 @@ impl firmware::types::VoltageReader for VBat {
 }
 
 pub type Backlight = firmware::types::Backlight<
-    PwmPin<'static, TIM4, Channel1>,
-    PwmPin<'static, TIM4, Channel2>,
-    PwmPin<'static, TIM4, Channel3>,
+    PwmPin<TIM4, Channel1, PB6<Analog>>,
+    PwmPin<TIM4, Channel2, PB7<Analog>>,
+    PwmPin<TIM4, Channel3, PB8<Analog>>,
 >;
 
 pub struct DisplayPowerPin(PB9<stm32g0_hal::gpio::Output<PushPull>>);
@@ -152,9 +152,9 @@ impl firmware::types::Board for Board {
     type UsbPower = UsbPowerControl;
     type ChargerEvent = EventWaiter;
     type Watchdog = Watchdog;
-    type RedPwm = PwmPin<'static, TIM4, Channel1>;
-    type GreenPwm = PwmPin<'static, TIM4, Channel2>;
-    type BluePwm = PwmPin<'static, TIM4, Channel3>;
+    type RedPwm = PwmPin<TIM4, Channel1, PB6<Analog>>;
+    type GreenPwm = PwmPin<TIM4, Channel2, PB7<Analog>>;
+    type BluePwm = PwmPin<TIM4, Channel3, PB8<Analog>>;
 
     fn split(self) -> firmware::types::BoardParts<Self> {
         firmware::types::BoardParts {
@@ -173,7 +173,7 @@ impl firmware::types::Board for Board {
 
 pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
     let _cp = CorePeripherals::take().ok_or(Error::AlreadyTaken)?;
-    let dp = Peripherals::take().ok_or(Error::AlreadyTaken)?;
+    let mut dp = Peripherals::take().ok_or(Error::AlreadyTaken)?;
 
     // Enable debug while stopped to keep probe-rs happy while WFI
     // Enabling DMA resolves another instability issue:
@@ -184,16 +184,29 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
         dp.RCC.ahbenr().modify(|_, w| w.dma1en().set_bit());
     }
 
+    let mut pwr = dp.PWR.constrain(&mut dp.RCC);
+
     // Set clock to 16MHz.
     // Check I2C clock requirements (RM0444 32.4.4) before lowering.
     let clocks = Config::sysclk_hsi(Prescaler::Div1).enable_lsi();
-    let mut rcc = dp.RCC.constrain(clocks);
+    let mut rcc = dp.RCC.constrain(clocks, &mut pwr, &mut dp.FLASH);
+
+    // Upon reset, UCPD dead-battery pull-down resistors may be connected on PB15, PA8, PD0,
+    // or PD2. Clock SYSCFG, strobe UCPDx_STROBE in SYSCFG_CFGR1 to disconnect them (PB15 is
+    // joystick.select), and gate SYSCFG back off once the APB write completes.
+    SYSCFG::enable(&mut rcc);
+    let syscfg = dp.SYSCFG;
+    syscfg
+        .cfgr1()
+        .modify(|_, w| w.ucpd1_strobe().set_bit().ucpd2_strobe().set_bit());
+    let _ = syscfg.cfgr1().read();
+    SYSCFG::disable(&mut rcc);
 
     let gpiob = dp.GPIOB.split(&mut rcc);
 
     let _pwrctl = gpiob.pb0.into_push_pull_output_in_state(PinState::High);
 
-    let backlight_pwm = BACKLIGHT_PWM.init(dp.TIM4.constrain().pwm(0, u16::MAX, &mut rcc));
+    let pwm_channels = dp.TIM4.constrain().pwm(0, u16::MAX, &mut rcc);
     let mut adc = dp.ADC.constrain(&mut rcc);
 
     adc.calibrate();
@@ -212,15 +225,6 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
 
     let system_timer = dp.LPTIM2.constrain();
     let ticker = Ticker::new(system_timer, &mut rcc);
-
-    // Upon reset, a pull-down resistor might be present on PB15, PA8, PD0, or PD2,
-    // depending on the voltage level on PB0, PA9, PC6, PA10, PD1, and PD3. In order
-    // to disable this resistor, strobe the UCPDx_STROBE bit of the SYSCFG_CFGR1
-    // register during start-up sequence.
-    let syscfg = dp.SYSCFG;
-    syscfg
-        .cfgr1()
-        .modify(|_, w| w.ucpd1_strobe().set_bit().ucpd2_strobe().set_bit());
 
     let mut exti = dp.EXTI;
 
@@ -269,8 +273,8 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
         NVIC::unmask(Interrupt::UCPD1_UCPD2_USB);
     }
 
-    let mut iwdg = Iwdg::new(dp.IWDG);
-    iwdg.start(IwdgPrescaler::DivideBy256, 0xFFF);
+    let mut iwdg = dp.IWDG.constrain();
+    iwdg.start(IwdgPrescaler::DivideBy256, iwdg::MAX_RELOAD);
 
     Ok((
         super::env::Env::new(ticker),
@@ -281,9 +285,9 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
                 vbat: gpiob.pb2.into_analog(),
             },
             backlight: Backlight {
-                red: backlight_pwm.bind_pin(gpiob.pb6.into_alternate()),
-                green: backlight_pwm.bind_pin(gpiob.pb7.into_alternate()),
-                blue: backlight_pwm.bind_pin(gpiob.pb8.into_alternate()),
+                red: pwm_channels.ch1.bind_pin(gpiob.pb6),
+                green: pwm_channels.ch2.bind_pin(gpiob.pb7),
+                blue: pwm_channels.ch3.bind_pin(gpiob.pb8),
             },
             display_power: DisplayPowerPin::new(
                 gpiob.pb9.into_push_pull_output_in_state(PinState::High),
@@ -301,7 +305,6 @@ static CHARGER_EVENT: async_scheduler::sync::mailbox::Mailbox<()> =
     async_scheduler::sync::mailbox::Mailbox::new();
 static JOYSTICK_EVENT: async_scheduler::sync::mailbox::Mailbox<()> =
     async_scheduler::sync::mailbox::Mailbox::new();
-static BACKLIGHT_PWM: StaticCell<Pwm<TIM4>> = StaticCell::new();
 
 #[interrupt]
 fn EXTI4_15() {
