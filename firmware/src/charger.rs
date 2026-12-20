@@ -1,9 +1,10 @@
+use core::convert::Infallible;
+
 use bq24259::BQ24259;
 use embedded_hal::i2c::I2c;
 use futures::FutureExt;
 use rtt_target::debug_rprintln;
 
-use crate::error::{Error, I2cError};
 use crate::station_data::StationData;
 use crate::time::{Duration, now, timeout};
 use crate::types::{EventWaiter, OnOff, VoltageReader, Watchdog};
@@ -46,40 +47,51 @@ where
         }
     }
 
-    pub async fn task(&mut self) -> Result<(), Error<I2cBus::Error>> {
+    pub async fn task(&mut self) {
         self.watchdog.feed();
-        self.charger.reset_watchdog().map_err(I2cError)?;
-
+        self.reset_charger_watchdog();
         self.update_battery_state();
-        self.power_good = self.update_charger_state()?;
+        match self.update_charger_state() {
+            Ok(power_good) => self.power_good = power_good,
+            Err(err) => debug_rprintln!("charger status error: {:?}", err),
+        }
         self.report_power_state();
 
         loop {
             // Default charger watchdog timeout is 40 seconds.
             // IWDG timeout is 32.7 seconds.
-            timeout(
+            let _ = timeout(
                 Duration::from_secs(31),
-                self.charger_event
-                    .wait()
-                    .map(Ok::<(), Error<I2cBus::Error>>),
+                self.charger_event.wait().map(Ok::<(), Infallible>),
             )
-            .await?;
+            .await;
 
             debug_rprintln!("charger watchdog reset");
 
+            // Feed IWDG before touching I2C so a bus fault never starves the hardware watchdog.
             self.watchdog.feed();
-            self.charger.reset_watchdog().map_err(I2cError)?;
+            self.reset_charger_watchdog();
             self.update_battery_state();
 
             // Refresh status and faults on every wakeup (both INT edges and 31 s watchdog ticks)
             // so PG, charge state, and cleared faults self-heal if a 256 µs INT pulse is missed.
-            let power_good = self.update_charger_state()?;
-            if power_good != self.power_good {
-                self.power_good = power_good;
-                self.report_power_state();
+            match self.update_charger_state() {
+                Ok(power_good) => {
+                    if power_good != self.power_good {
+                        self.power_good = power_good;
+                        self.report_power_state();
+                    }
+                }
+                Err(err) => debug_rprintln!("charger status error: {:?}", err),
             }
 
             self.system_data.maybe_record_history(now().await);
+        }
+    }
+
+    fn reset_charger_watchdog(&mut self) {
+        if let Err(err) = self.charger.reset_watchdog() {
+            debug_rprintln!("charger watchdog error: {:?}", err);
         }
     }
 
@@ -91,7 +103,7 @@ where
         }
     }
 
-    fn update_charger_state(&mut self) -> Result<bool, I2cError<I2cBus::Error>> {
+    fn update_charger_state(&mut self) -> Result<bool, I2cBus::Error> {
         let charger_status = self.charger.status()?;
         self.system_data.set_charger_status(charger_status);
 
@@ -118,17 +130,19 @@ mod tests {
     use async_scheduler::executor::LocalExecutor;
     use bq24259::registers::{Chrg, REG_NEW_FAULT, REG_POWER_ON_CONFIGURATION, REG_SYSTEM_STATUS};
     use embedded_hal::i2c::{Error as HalI2cError, ErrorKind, ErrorType, Operation};
+    use futures::select_biased;
 
+    use crate::time::sleep;
     use crate::time::tests::SimEnv;
 
     use super::*;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct StopTest;
+    struct MockBusError;
 
-    impl HalI2cError for StopTest {
+    impl HalI2cError for MockBusError {
         fn kind(&self) -> ErrorKind {
-            ErrorKind::Other
+            ErrorKind::NoAcknowledge(embedded_hal::i2c::NoAcknowledgeSource::Unknown)
         }
     }
 
@@ -138,11 +152,12 @@ mod tests {
         reg_fault: u8,
         last_reg: u8,
         watchdog_resets: usize,
-        stop_after_resets: usize,
+        fail_on_reset: Option<usize>,
+        power_good_from_reset: usize,
     }
 
     impl ErrorType for MockChargerI2c {
-        type Error = StopTest;
+        type Error = MockBusError;
     }
 
     impl I2c for MockChargerI2c {
@@ -155,20 +170,25 @@ mod tests {
                 match op {
                     Operation::Write(bytes) => {
                         self.last_reg = bytes[0];
-                        if bytes.len() == 2 && bytes[0] == REG_POWER_ON_CONFIGURATION {
+                        // BQ24259::reset_watchdog starts with a 1-byte register pointer write
+                        // to read REG_POWER_ON_CONFIGURATION before writing back the reset bit.
+                        if bytes.len() == 1 && bytes[0] == REG_POWER_ON_CONFIGURATION {
                             self.watchdog_resets += 1;
-                            if self.watchdog_resets > self.stop_after_resets {
-                                return Err(StopTest);
-                            }
-                            self.reg_power_on = bytes[1];
-                            // Simulate external USB power arriving between initial setup and the
-                            // first 31 s watchdog timeout without any INT edge firing.
-                            if self.watchdog_resets == 2 {
+                            if self.watchdog_resets >= self.power_good_from_reset {
                                 self.reg_status = (1 << 2) | (0b10 << 4); // PG = 1, FastCharging
                             }
                         }
+                        if self.fail_on_reset == Some(self.watchdog_resets) {
+                            return Err(MockBusError);
+                        }
+                        if bytes.len() == 2 && bytes[0] == REG_POWER_ON_CONFIGURATION {
+                            self.reg_power_on = bytes[1];
+                        }
                     }
                     Operation::Read(buf) => {
+                        if self.fail_on_reset == Some(self.watchdog_resets) {
+                            return Err(MockBusError);
+                        }
                         buf[0] = match self.last_reg {
                             REG_POWER_ON_CONFIGURATION => self.reg_power_on,
                             REG_SYSTEM_STATUS => self.reg_status,
@@ -210,10 +230,12 @@ mod tests {
         }
     }
 
-    struct NoopWatchdog;
+    struct CountWatchdog<'a>(&'a Cell<usize>);
 
-    impl Watchdog for NoopWatchdog {
-        fn feed(&mut self) {}
+    impl Watchdog for CountWatchdog<'_> {
+        fn feed(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
     }
 
     #[test]
@@ -221,6 +243,7 @@ mod tests {
         let env = SimEnv::default();
         let data = StationData::new();
         let usb_state = Cell::new(None);
+        let feeds = Cell::new(0);
 
         let i2c = MockChargerI2c {
             reg_power_on: 0,
@@ -228,7 +251,8 @@ mod tests {
             reg_fault: 0,
             last_reg: 0,
             watchdog_resets: 0,
-            stop_after_resets: 2,
+            fail_on_reset: None,
+            power_good_from_reset: 2,
         };
 
         let mut charger = Charger::new(
@@ -236,19 +260,62 @@ mod tests {
             NeverEvent,
             ConstVBat(3950),
             TrackUsbPower(&usb_state),
-            NoopWatchdog,
+            CountWatchdog(&feeds),
             &data,
         );
 
-        let mut result = Ok(());
         LocalExecutor::new(&env).run([pin!(async {
-            result = charger.task().await;
+            select_biased! {
+                () = charger.task().fuse() => unreachable!("charger task should not exit"),
+                () = sleep(Duration::from_secs(40)).fuse() => {}
+            }
         })]);
 
-        assert_eq!(result, Err(Error::I2c(I2cError(StopTest))));
+        assert_eq!(feeds.get(), 2);
         assert_eq!(usb_state.get(), Some(true));
         assert!(data.sensor_data().charger_status.pg());
         assert_eq!(data.sensor_data().charger_status.chrg(), Chrg::FastCharging);
         assert_eq!(data.sensor_data().battery_millivolts, 3950);
+    }
+
+    #[test]
+    fn transient_i2c_error_still_feeds_watchdog_and_recovers() {
+        let env = SimEnv::default();
+        let data = StationData::new();
+        let usb_state = Cell::new(None);
+        let feeds = Cell::new(0);
+
+        let i2c = MockChargerI2c {
+            reg_power_on: 0,
+            reg_status: 0,
+            reg_fault: 0,
+            last_reg: 0,
+            watchdog_resets: 0,
+            fail_on_reset: Some(2),
+            power_good_from_reset: 2,
+        };
+
+        let mut charger = Charger::new(
+            BQ24259::new(i2c),
+            NeverEvent,
+            ConstVBat(4010),
+            TrackUsbPower(&usb_state),
+            CountWatchdog(&feeds),
+            &data,
+        );
+
+        LocalExecutor::new(&env).run([pin!(async {
+            select_biased! {
+                () = charger.task().fuse() => unreachable!("charger task should not exit"),
+                () = sleep(Duration::from_secs(70)).fuse() => {}
+            }
+        })]);
+
+        // Watchdog fed at boot (0 s), during the failed I2C cycle (31 s), and on recovery (62 s).
+        assert_eq!(feeds.get(), 3);
+        assert_eq!(usb_state.get(), Some(true));
+        assert!(data.sensor_data().charger_status.pg());
+        assert_eq!(data.sensor_data().charger_status.chrg(), Chrg::FastCharging);
+        assert_eq!(data.sensor_data().battery_millivolts, 4010);
     }
 }
