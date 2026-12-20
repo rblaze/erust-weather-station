@@ -18,8 +18,14 @@ use rtt_target::rtt_init_print;
 fn panic(info: &PanicInfo) -> ! {
     debug_rprintln!("{}", info);
 
-    cortex_m::asm::bkpt();
-    cortex_m::asm::udf();
+    #[cfg(debug_assertions)]
+    {
+        cortex_m::asm::bkpt();
+        cortex_m::asm::udf();
+    }
+
+    #[cfg(not(debug_assertions))]
+    cortex_m::peripheral::SCB::sys_reset();
 }
 
 #[entry]
