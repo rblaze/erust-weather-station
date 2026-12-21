@@ -16,6 +16,7 @@ use usb_device::device::{
 use firmware::error::Error;
 
 use crate::board::I2cError;
+use crate::env::{DeepSleepLock, lock_deep_sleep};
 
 pub type UsbBus = stm32g0_hal::usb::Bus<stm32g0_hal::pac::USB>;
 pub type CdcAcm = usbd_serial::CdcAcmClass<'static, UsbBus>;
@@ -272,7 +273,7 @@ impl UsbSerialPort {
 
         let bytes_read = loop {
             let read_result = critical_section::with(|cs| {
-                if !USB_RUNNING.borrow(cs).get() {
+                if !is_usb_running(cs) {
                     return None;
                 }
                 let mut usb_device_ref = self.bus.borrow_ref_mut(cs);
@@ -298,7 +299,7 @@ impl UsbSerialPort {
 
     fn write_chunk(&self, buf: &[u8]) -> Result<usize, Error<I2cError>> {
         critical_section::with(|cs| {
-            if !USB_RUNNING.borrow(cs).get() {
+            if !is_usb_running(cs) {
                 return Some(0);
             }
             let usb_device_ref = self.bus.borrow_ref(cs);
@@ -366,13 +367,17 @@ static USB_DEVICE: MutexWithUsbDevice = Mutex::new(RefCell::new(None));
 static USB_READ_EVENT: Mailbox<()> = Mailbox::new();
 static USB_WRITE_EVENT: Mailbox<()> = Mailbox::new();
 static USB_POWER: MutexWithPowerState = Mutex::new(Cell::new(PowerState::Battery));
-static USB_RUNNING: Mutex<Cell<bool>> = Mutex::new(Cell::new(false));
+static USB_DEEP_SLEEP_LOCK: Mutex<RefCell<Option<DeepSleepLock>>> = Mutex::new(RefCell::new(None));
+
+fn is_usb_running(cs: critical_section::CriticalSection<'_>) -> bool {
+    USB_DEEP_SLEEP_LOCK.borrow_ref(cs).is_some()
+}
 
 #[interrupt]
 fn UCPD1_UCPD2_USB() {
     debug_rprintln!("USB interrupt");
     critical_section::with(|cs| {
-        if !USB_RUNNING.borrow(cs).get() {
+        if !is_usb_running(cs) {
             return;
         }
 
@@ -428,8 +433,12 @@ fn notify_on_poll(result: Result<(), usbd_serial::UsbError>, event: &Mailbox<()>
 }
 
 fn start_usb(cs: critical_section::CriticalSection<'_>) {
-    if USB_RUNNING.borrow(cs).replace(true) {
-        return;
+    {
+        let mut lock = USB_DEEP_SLEEP_LOCK.borrow_ref_mut(cs);
+        if lock.is_some() {
+            return;
+        }
+        *lock = Some(lock_deep_sleep());
     }
     debug_rprintln!("starting USB");
 
@@ -449,7 +458,7 @@ fn start_usb(cs: critical_section::CriticalSection<'_>) {
 }
 
 fn stop_usb(cs: critical_section::CriticalSection<'_>) {
-    if !USB_RUNNING.borrow(cs).replace(false) {
+    if USB_DEEP_SLEEP_LOCK.borrow_ref_mut(cs).take().is_none() {
         return;
     }
     debug_rprintln!("shutting down USB");
@@ -502,7 +511,7 @@ pub(super) fn serial_port(usb: UsbBus, rcc: Rcc) -> UsbSerialPort {
         );
         // UsbDeviceBuilder::build() powers up the transceiver and DP pull-up. Shut USB down so
         // hardware matches the initial PowerState::Battery state until Charger::task checks PG.
-        USB_RUNNING.borrow(cs).set(true);
+        *USB_DEEP_SLEEP_LOCK.borrow_ref_mut(cs) = Some(lock_deep_sleep());
         stop_usb(cs);
     });
 

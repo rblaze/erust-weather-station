@@ -1,5 +1,6 @@
 #![allow(unsafe_code)]
 
+use critical_section::CriticalSection;
 use embedded_hal::digital::InputPin;
 use stm32g0_hal::adc::{Adc, AdcExt};
 use stm32g0_hal::exti::{Event, ExtiExt};
@@ -8,9 +9,11 @@ use stm32g0_hal::gpio::{Analog, GpioExt, Input, PinState, PullUp, SignalEdge};
 use stm32g0_hal::i2c::{self, I2c, I2cExt};
 use stm32g0_hal::iwdg::{self, Iwdg, IwdgExt, IwdgPrescaler};
 use stm32g0_hal::pac::{CorePeripherals, Peripherals};
-use stm32g0_hal::pac::{EXTI, I2C3, NVIC, SYSCFG, TIM4};
+#[cfg(debug_assertions)]
+use stm32g0_hal::pac::{DBG, DMA1};
+use stm32g0_hal::pac::{EXTI, I2C3, NVIC, PWR, SYSCFG, TIM4};
 use stm32g0_hal::pac::{Interrupt, interrupt};
-use stm32g0_hal::pwr::PwrExt;
+use stm32g0_hal::pwr::{PwrExt, StopMode};
 use stm32g0_hal::rcc::config::{Config, Prescaler};
 use stm32g0_hal::rcc::{RccExt, ResetEnable};
 use stm32g0_hal::timer::{Channel1, Channel2, Channel3, LptimExt, PwmPin, TimerExt};
@@ -153,18 +156,27 @@ impl firmware::types::Board for Board {
     }
 }
 
-pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
-    let _cp = CorePeripherals::take().ok_or(Error::AlreadyTaken)?;
-    let mut dp = Peripherals::take().ok_or(Error::AlreadyTaken)?;
+/// Prepares board peripherals before entering `Stop 1` mode.
+pub(crate) fn prepare_for_deep_sleep(_cs: CriticalSection<'_>) {
+    let i2c3 = unsafe { &*I2C3::ptr() };
+    // RM0444 §32.4.16 and §32.5 require PE = 0 before Stop mode when WUPEN = 0
+    // (I2C3 has no Stop wakeup block). Waiting for PE == 0 enforces the 3-APB-clock
+    // disable synchronization (§32.4.6) before WFI stops PCLK while keeping
+    // open-drain SDA/SCL released and preserving TIMINGR and filter settings.
+    i2c3.cr1().modify(|_, w| w.pe().disabled());
+    while i2c3.cr1().read().pe().is_enabled() {}
+}
 
-    // Enable debug while stopped to keep probe-rs happy while WFI
-    // Enabling DMA resolves another instability issue:
-    // https://github.com/probe-rs/probe-rs/issues/350
-    #[cfg(debug_assertions)]
-    {
-        dp.DBG.cr().modify(|_, w| w.dbg_stop().set_bit());
-        dp.RCC.ahbenr().modify(|_, w| w.dma1en().set_bit());
-    }
+/// Restores board peripherals after waking from `Stop 1` mode.
+pub(crate) fn restore_from_deep_sleep(_cs: CriticalSection<'_>) {
+    let i2c3 = unsafe { &*I2C3::ptr() };
+    i2c3.cr1().modify(|_, w| w.pe().enabled());
+    let _ = i2c3.cr1().read();
+}
+
+pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
+    let cp = CorePeripherals::take().ok_or(Error::AlreadyTaken)?;
+    let mut dp = Peripherals::take().ok_or(Error::AlreadyTaken)?;
 
     let mut pwr = dp.PWR.constrain(&mut dp.RCC);
 
@@ -172,6 +184,20 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
     // Check I2C clock requirements (RM0444 32.4.4) before lowering.
     let clocks = Config::sysclk_hsi(Prescaler::Div1).enable_lsi();
     let mut rcc = dp.RCC.constrain(clocks, &mut pwr, &mut dp.FLASH);
+    pwr.set_stop_mode(StopMode::Stop1);
+    PWR::disable(&mut rcc);
+
+    // Keep FCLK/HCLK running in Stop mode so SWD stays attached under `--features debug-stop`,
+    // and enable DMA1 so SRAM stays clocked for RTT in Sleep mode (RM0444 §40.9.1,
+    // https://github.com/probe-rs/probe-rs/issues/350).
+    #[cfg(debug_assertions)]
+    {
+        DBG::enable(&mut rcc);
+        dp.DBG.cr().modify(|_, w| w.dbg_stop().set_bit());
+        let _ = dp.DBG.cr().read();
+        DBG::disable(&mut rcc);
+        DMA1::enable(&mut rcc);
+    }
 
     // Upon reset, UCPD dead-battery pull-down resistors may be connected on PB15, PA8, PD0,
     // or PD2. Clock SYSCFG, strobe UCPDx_STROBE in SYSCFG_CFGR1 to disconnect them (PB15 is
@@ -262,7 +288,7 @@ pub fn init() -> Result<(super::env::Env, Board), Error<I2cError>> {
     iwdg.start(IwdgPrescaler::DivideBy256, iwdg::MAX_RELOAD);
 
     Ok((
-        super::env::Env::new(ticker),
+        super::env::Env::new(ticker, cp.SCB),
         Board {
             joystick,
             vbat: VBat {

@@ -10,7 +10,7 @@ use crate::error::Error;
 use crate::screen::Lcd;
 use crate::station_data::{SensorData, StationData};
 use crate::time::{Duration, Instant, MicrosDuration, now, sleep, sleep_at_least};
-use crate::types::Backlight;
+use crate::types::{Backlight, DeepSleepControl};
 
 use super::state::{DisplayData, DisplayPage, DisplayState, Power};
 
@@ -18,17 +18,21 @@ const DISPLAY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 // ST7036 requires >= 40 ms after VDD rises above 2.7 V before accepting instructions.
 const POWER_ON_RESET_DELAY: MicrosDuration = MicrosDuration::from_millis(40);
 
-pub struct View<'a, I2cBus, R: SetDutyCycle, G: SetDutyCycle, B: SetDutyCycle> {
+pub struct View<'a, E: DeepSleepControl, I2cBus, R: SetDutyCycle, G: SetDutyCycle, B: SetDutyCycle>
+{
     current_state: DisplayState,
     needs_power_sync: bool,
     display: Lcd<I2cBus>,
     backlight: Backlight<R, G, B>,
+    deep_sleep_control: &'a E,
+    deep_sleep_lock: Option<E::DeepSleepLock<'a>>,
     state: &'a DisplayData,
     data: &'a StationData,
 }
 
-impl<'a, I2cBus, R, G, B> View<'a, I2cBus, R, G, B>
+impl<'a, E, I2cBus, R, G, B> View<'a, E, I2cBus, R, G, B>
 where
+    E: DeepSleepControl,
     I2cBus: I2c,
     R: SetDutyCycle<Error: Into<Error<I2cBus::Error>>>,
     G: SetDutyCycle<Error: Into<Error<I2cBus::Error>>>,
@@ -37,6 +41,7 @@ where
     pub fn new(
         display: Lcd<I2cBus>,
         backlight: Backlight<R, G, B>,
+        deep_sleep_control: &'a E,
         state: &'a DisplayData,
         data: &'a StationData,
     ) -> Self {
@@ -45,6 +50,8 @@ where
             needs_power_sync: false,
             display,
             backlight,
+            deep_sleep_control,
+            deep_sleep_lock: None,
             state,
             data,
         }
@@ -122,6 +129,15 @@ where
             .blue
             .set_duty_cycle_percent(brightness_pct)
             .map_err(Into::into)?;
+
+        // TIM4 latches static Low (0%) and High (100%) outputs immediately, whereas
+        // intermediate duty cycles require TIM4's clock to stay active in Sleep mode.
+        if brightness_pct == 0 || brightness_pct >= 100 {
+            self.deep_sleep_lock = None;
+        } else {
+            self.deep_sleep_lock
+                .get_or_insert_with(|| self.deep_sleep_control.lock_deep_sleep());
+        }
 
         Ok(())
     }
@@ -364,6 +380,7 @@ mod tests {
                 green: NoopPwm,
                 blue: NoopPwm,
             },
+            &env,
             &state,
             &data,
         );
@@ -395,5 +412,66 @@ mod tests {
         })]);
 
         assert_eq!(lcd_state.borrow().booster_off_count, 1);
+    }
+
+    #[test]
+    fn view_locks_deep_sleep_only_for_intermediate_backlight_pwm() {
+        let env = SimEnv::default();
+        let data = StationData::new();
+        let state = DisplayData::new();
+        let lcd_state = RefCell::new(MockLcdState {
+            fail_next_write: false,
+            entry_mode_count: 0,
+            booster_off_count: 0,
+            row1: [b' '; 20],
+        });
+
+        state.show_next_page(Instant::from_ticks(0));
+        state.set_display_power(Power::On);
+
+        let mut view = View::new(
+            Lcd::new(MockLcdBus(&lcd_state)),
+            Backlight {
+                red: NoopPwm,
+                green: NoopPwm,
+                blue: NoopPwm,
+            },
+            &env,
+            &state,
+            &data,
+        );
+
+        LocalExecutor::new(&env).run([pin!(async {
+            select_biased! {
+                res = view.task().fuse() => panic!("view task unexpectedly exited: {res:?}"),
+                () = async {
+                    sleep(Duration::from_secs(1)).await;
+                    assert_eq!(env.deep_sleep_lock_count(), 0);
+
+                    // 0% -> 50%: acquire deep sleep lock.
+                    state.set_next_backlight_mode();
+                    sleep(Duration::from_secs(1)).await;
+                    assert_eq!(env.deep_sleep_lock_count(), 1);
+
+                    // 50% -> 100%: release deep sleep lock.
+                    state.set_next_backlight_mode();
+                    sleep(Duration::from_secs(1)).await;
+                    assert_eq!(env.deep_sleep_lock_count(), 0);
+
+                    // 100% -> 0%: keep deep sleep unlocked.
+                    state.set_next_backlight_mode();
+                    sleep(Duration::from_secs(1)).await;
+                    assert_eq!(env.deep_sleep_lock_count(), 0);
+
+                    // 0% -> 50%: re-acquire deep sleep lock before exiting to verify Drop.
+                    state.set_next_backlight_mode();
+                    sleep(Duration::from_secs(1)).await;
+                    assert_eq!(env.deep_sleep_lock_count(), 1);
+                }.fuse() => {}
+            }
+        })]);
+
+        drop(view);
+        assert_eq!(env.deep_sleep_lock_count(), 0);
     }
 }

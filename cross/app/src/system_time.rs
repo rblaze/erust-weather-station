@@ -72,52 +72,50 @@ impl Ticker {
         })
     }
 
-    /// Sleeps until `tick` is reached or another enabled interrupt wakes the core.
+    /// Arms `LPTIM2` to wake at `tick` and reports whether the caller should sleep.
     ///
-    /// Returns immediately if `tick` has already passed. Long sleeps advance in steps of at
-    /// most `MAX_SLEEP_TICKS` so `ticks` updates well before the 16-bit counter wraps.
-    pub fn sleep_until(&self, cs: CriticalSection, tick: Option<Instant>) {
-        {
-            let mut slot = TIMER.borrow_ref_mut(cs);
-            let active = slot.as_mut().expect("Ticker not initialized");
-            let (now, cnt) = active.advance_ticks();
+    /// Returns `false` if `tick` has already passed. Long sleeps advance in steps of at most
+    /// `MAX_SLEEP_TICKS` so `ticks` updates well before the 16-bit counter wraps.
+    pub fn prepare_sleep(&self, cs: CriticalSection, tick: Option<Instant>) -> bool {
+        let mut slot = TIMER.borrow_ref_mut(cs);
+        let active = slot.as_mut().expect("Ticker not initialized");
+        let (now, cnt) = active.advance_ticks();
 
-            let (desired_cmp, step_deadline) = if let Some(deadline) = tick {
-                let target_tick = deadline.as_ticks();
-                if target_tick <= now {
-                    debug_rprintln!("Wakeup time already passed");
-                    return;
-                }
+        let (desired_cmp, step_deadline) = if let Some(deadline) = tick {
+            let target_tick = deadline.as_ticks();
+            if target_tick <= now {
+                debug_rprintln!("Wakeup time already passed");
+                return false;
+            }
 
-                let sleep_ticks = (target_tick - now).min(Self::MAX_SLEEP_TICKS) as u16;
-                let target_cnt = cnt.wrapping_add(sleep_ticks);
-                // RM0444 §26.7.7 requires CMP < ARR (0xFFFF). ArrMatch already fires at 0xFFFF,
-                // so park CMP at IDLE_CMP when target_cnt lands on 0xFFFF.
-                let cmp = if target_cnt == Self::MAX_COUNTER {
-                    Self::IDLE_CMP
-                } else {
-                    target_cnt
-                };
-                (cmp, Some(now + TimerTicks::from(sleep_ticks)))
+            let sleep_ticks = (target_tick - now).min(Self::MAX_SLEEP_TICKS) as u16;
+            let target_cnt = cnt.wrapping_add(sleep_ticks);
+            // RM0444 §26.7.7 requires CMP < ARR (0xFFFF). ArrMatch already fires at 0xFFFF,
+            // so park CMP at IDLE_CMP when target_cnt lands on 0xFFFF.
+            let cmp = if target_cnt == Self::MAX_COUNTER {
+                Self::IDLE_CMP
             } else {
-                (Self::IDLE_CMP, None)
+                target_cnt
             };
+            (cmp, Some(now + TimerTicks::from(sleep_ticks)))
+        } else {
+            (Self::IDLE_CMP, None)
+        };
 
-            if active.timer.cmp() != desired_cmp {
-                active.timer.set_cmp(desired_cmp);
+        if active.timer.cmp() != desired_cmp {
+            active.timer.set_cmp(desired_cmp);
 
-                // set_cmp() waits ~3–6 LSI cycles (~100–200 µs) to synchronize with the LPTIM
-                // clock. Re-check the counter once CMPOK confirms the comparator is active.
-                // Skip WFI if CNT already passed the step deadline.
-                if let Some(deadline) = step_deadline
-                    && active.advance_ticks().0 >= deadline
-                {
-                    return;
-                }
+            // set_cmp() waits ~3–6 LSI cycles (~100–200 µs) to synchronize with the LPTIM
+            // clock. Re-check the counter once CMPOK confirms the comparator is active.
+            // Skip WFI if CNT already passed the step deadline.
+            if let Some(deadline) = step_deadline
+                && active.advance_ticks().0 >= deadline
+            {
+                return false;
             }
         }
 
-        cortex_m::asm::wfi();
+        true
     }
 }
 

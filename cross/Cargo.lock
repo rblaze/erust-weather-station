@@ -496,7 +496,7 @@ dependencies = [
 [[package]]
 name = "stm32g0-hal"
 version = "0.2.1"
-source = "git+https://github.com/rblaze/erust-stm32g0-hal.git#6877f4a8f4ee1be49b7e5332e0060525cd0edcf5"
+source = "git+https://github.com/rblaze/erust-stm32g0-hal.git#e8b469668c526e8081b66248e9ff8476582d5617"
 dependencies = [
  "bitfield 0.19.5",
  "cortex-m",

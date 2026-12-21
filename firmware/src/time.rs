@@ -85,14 +85,45 @@ pub async fn now() -> Instant {
 #[cfg(test)]
 pub(crate) mod tests {
     use core::pin::pin;
-    use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
     use async_scheduler::executor::{Environment, LocalExecutor};
+
+    use crate::types::DeepSleepControl;
 
     use super::*;
 
     #[derive(Debug, Default)]
-    pub(crate) struct SimEnv(AtomicI64);
+    pub(crate) struct SimEnv {
+        ticks: AtomicI64,
+        deep_sleep_locks: AtomicUsize,
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct SimDeepSleepLock<'a>(&'a SimEnv);
+
+    impl Drop for SimDeepSleepLock<'_> {
+        fn drop(&mut self) {
+            let prev = self.0.deep_sleep_locks.fetch_sub(1, Ordering::Relaxed);
+            assert!(prev > 0, "simulated deep sleep lock underflow");
+        }
+    }
+
+    impl SimEnv {
+        pub(crate) fn deep_sleep_lock_count(&self) -> usize {
+            self.deep_sleep_locks.load(Ordering::Relaxed)
+        }
+    }
+
+    impl DeepSleepControl for SimEnv {
+        type DeepSleepLock<'a> = SimDeepSleepLock<'a>;
+
+        fn lock_deep_sleep(&self) -> Self::DeepSleepLock<'_> {
+            let prev = self.deep_sleep_locks.fetch_add(1, Ordering::Relaxed);
+            assert!(prev < usize::MAX, "simulated deep sleep lock overflow");
+            SimDeepSleepLock(self)
+        }
+    }
 
     impl Environment for SimEnv {
         fn wait_for_event_with_deadline(
@@ -103,12 +134,12 @@ pub(crate) mod tests {
             if !event.load(Ordering::Acquire)
                 && let Some(deadline) = tick
             {
-                self.0.fetch_max(deadline.ticks(), Ordering::Relaxed);
+                self.ticks.fetch_max(deadline.ticks(), Ordering::Relaxed);
             }
         }
 
         fn ticks(&self) -> async_scheduler::time::Instant {
-            async_scheduler::time::Instant::new(self.0.load(Ordering::Relaxed))
+            async_scheduler::time::Instant::new(self.ticks.load(Ordering::Relaxed))
         }
     }
 

@@ -54,6 +54,17 @@ pub struct BoardParts<B: Board> {
     pub watchdog: B::Watchdog,
 }
 
+/// Controls whether the execution environment may enter deep sleep (`Stop` mode).
+pub trait DeepSleepControl {
+    type DeepSleepLock<'a>
+    where
+        Self: 'a;
+
+    /// Prevents the system from entering deep sleep while the returned guard is alive.
+    #[must_use = "dropping the guard immediately re-allows deep sleep"]
+    fn lock_deep_sleep(&self) -> Self::DeepSleepLock<'_>;
+}
+
 /// Hardware abstraction over all peripherals required to run the firmware.
 pub trait Board: Sized {
     type I2cError: embedded_hal::i2c::Error;

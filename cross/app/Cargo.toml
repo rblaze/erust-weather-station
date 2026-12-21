@@ -5,6 +5,10 @@ edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+# Skips RTT initialization and its deep-sleep lock so debug builds can test Stop 1.
+debug-stop = []
+
 [dependencies]
 firmware = { path = "../../firmware" }
 

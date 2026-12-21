@@ -24,7 +24,7 @@ use sensirion::sgp40::SGP40;
 use crate::charger::Charger;
 use crate::screen::Lcd;
 use crate::station_data::StationData;
-use crate::types::Board;
+use crate::types::{Board, DeepSleepControl};
 use crate::ui::{DisplayData, Power, View};
 
 async fn panic_if_exited<F: Future<Output: core::fmt::Debug>>(f: F) {
@@ -32,7 +32,7 @@ async fn panic_if_exited<F: Future<Output: core::fmt::Debug>>(f: F) {
 }
 
 /// Initializes drivers from `board` and runs all firmware tasks forever.
-pub fn run<E: Environment, B: Board>(env: &E, board: B) -> ! {
+pub fn run<E: Environment + DeepSleepControl, B: Board>(env: &E, board: B) -> ! {
     let parts = board.split();
     let i2c = RefCell::new(parts.i2c);
 
@@ -42,7 +42,7 @@ pub fn run<E: Environment, B: Board>(env: &E, board: B) -> ! {
     screen_state.set_display_power(Power::On);
 
     let lcd = Lcd::new(RefCellDevice::new(&i2c));
-    let mut lcd_view = View::new(lcd, parts.backlight, &screen_state, &station_data);
+    let mut lcd_view = View::new(lcd, parts.backlight, env, &screen_state, &station_data);
 
     let charger_device = BQ24259::new(RefCellDevice::new(&i2c));
     let mut charger = Charger::new(
