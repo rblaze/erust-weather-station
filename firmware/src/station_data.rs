@@ -165,11 +165,7 @@ impl StationData {
         });
     }
 
-    pub fn set_sgp4x_data(
-        &self,
-        measurement: &sensirion::scd4x::Measurement,
-        voc_index: Option<u16>,
-    ) {
+    pub fn set_co2_data(&self, measurement: &sensirion::scd4x::Measurement) {
         self.sensor_data.update(|data| {
             if data.co2_ppm != measurement.co2_ppm
                 || data.temp_celsius != measurement.temp_celsius
@@ -182,9 +178,19 @@ impl StationData {
                 co2_ppm: measurement.co2_ppm,
                 temp_celsius: measurement.temp_celsius,
                 humidity_percent: measurement.humidity_percent,
-                voc_index: voc_index.and_then(NonZero::new),
                 ..data
             }
+        });
+    }
+
+    pub fn set_voc_index(&self, voc_index: Option<u16>) {
+        let voc_index = voc_index.and_then(NonZero::new);
+        self.sensor_data.update(|data| {
+            if data.voc_index != voc_index {
+                self.update_event.post(());
+            }
+
+            SensorData { voc_index, ..data }
         });
     }
 
