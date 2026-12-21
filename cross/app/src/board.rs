@@ -298,8 +298,14 @@ fn EXTI4_15() {
         exti.unpend(Event::Gpio5);
     }
 
-    if exti.fpr1().read().bits() != 0 {
-        // Remaining lines are assigned to joystick.
+    let fpr1 = exti.fpr1().read();
+    if fpr1.fpif10().is_pending()
+        || fpr1.fpif11().is_pending()
+        || fpr1.fpif12().is_pending()
+        || fpr1.fpif13().is_pending()
+        || fpr1.fpif14().is_pending()
+        || fpr1.fpif15().is_pending()
+    {
         JOYSTICK_EVENT.post(());
 
         // Clear interrupt for joystick GPIO lines
