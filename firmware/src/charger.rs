@@ -16,7 +16,7 @@ pub struct Charger<'a, I2cBus, ChargerEvent, VBat, UsbPower, Wd> {
     usb_power: UsbPower,
     watchdog: Wd,
     system_data: &'a StationData,
-    power_good: bool,
+    power_good: Option<bool>,
 }
 
 impl<'a, I2cBus, ChargerEvent, VBat, UsbPower, Wd>
@@ -43,19 +43,12 @@ where
             usb_power,
             watchdog,
             system_data,
-            power_good: false,
+            power_good: None,
         }
     }
 
     pub async fn task(&mut self) {
-        self.watchdog.feed();
-        self.reset_charger_watchdog();
-        self.update_battery_state();
-        match self.update_charger_state() {
-            Ok(power_good) => self.power_good = power_good,
-            Err(err) => debug_rprintln!("charger status error: {:?}", err),
-        }
-        self.report_power_state();
+        self.poll_charger();
 
         loop {
             // Default charger watchdog timeout is 40 seconds.
@@ -68,35 +61,37 @@ where
 
             debug_rprintln!("charger watchdog reset");
 
-            // Feed IWDG before touching I2C so a bus fault never starves the hardware watchdog.
-            self.watchdog.feed();
-            self.reset_charger_watchdog();
-            self.update_battery_state();
-
             // Refresh status and faults on every wakeup (both INT edges and 31 s watchdog ticks)
             // so PG, charge state, and cleared faults self-heal if a 256 µs INT pulse is missed.
-            match self.update_charger_state() {
-                Ok(power_good) => {
-                    if power_good != self.power_good {
-                        self.power_good = power_good;
-                        self.report_power_state();
-                    }
-                }
-                Err(err) => debug_rprintln!("charger status error: {:?}", err),
-            }
-
+            self.poll_charger();
             self.system_data.maybe_record_history(now().await);
         }
     }
 
-    fn reset_charger_watchdog(&mut self) {
-        if let Err(err) = self.charger.reset_watchdog() {
-            debug_rprintln!("charger watchdog error: {:?}", err);
+    fn poll_charger(&mut self) {
+        // Feed IWDG before touching I2C so a bus fault never starves the hardware watchdog.
+        self.watchdog.feed();
+        self.update_battery_state();
+
+        match self.update_charger_state() {
+            Ok(power_good) => {
+                if self.power_good != Some(power_good) {
+                    self.power_good = Some(power_good);
+                    self.report_power_state(power_good);
+                }
+            }
+            Err(err) => {
+                debug_rprintln!("charger I2C error: {:?}", err);
+                if self.power_good.is_none() {
+                    self.power_good = Some(false);
+                    self.report_power_state(false);
+                }
+            }
         }
     }
 
-    fn report_power_state(&mut self) {
-        if self.power_good {
+    fn report_power_state(&mut self, power_good: bool) {
+        if power_good {
             self.usb_power.on();
         } else {
             self.usb_power.off();
@@ -104,6 +99,8 @@ where
     }
 
     fn update_charger_state(&mut self) -> Result<bool, I2cBus::Error> {
+        self.charger.reset_watchdog()?;
+
         let charger_status = self.charger.status()?;
         self.system_data.set_charger_status(charger_status);
 

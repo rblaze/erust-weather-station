@@ -110,36 +110,18 @@ where
     }
 
     fn set_backlight(&mut self, brightness_pct: u8) -> Result<(), Error<I2cBus::Error>> {
-        match brightness_pct {
-            100 => {
-                self.backlight
-                    .red
-                    .set_duty_cycle_fully_on()
-                    .map_err(Into::into)?;
-                self.backlight
-                    .green
-                    .set_duty_cycle_fully_on()
-                    .map_err(Into::into)?;
-                self.backlight
-                    .blue
-                    .set_duty_cycle_fully_on()
-                    .map_err(Into::into)?;
-            }
-            pct => {
-                self.backlight
-                    .red
-                    .set_duty_cycle_percent(pct)
-                    .map_err(Into::into)?;
-                self.backlight
-                    .green
-                    .set_duty_cycle_percent(pct)
-                    .map_err(Into::into)?;
-                self.backlight
-                    .blue
-                    .set_duty_cycle_percent(pct)
-                    .map_err(Into::into)?;
-            }
-        }
+        self.backlight
+            .red
+            .set_duty_cycle_percent(brightness_pct)
+            .map_err(Into::into)?;
+        self.backlight
+            .green
+            .set_duty_cycle_percent(brightness_pct)
+            .map_err(Into::into)?;
+        self.backlight
+            .blue
+            .set_duty_cycle_percent(brightness_pct)
+            .map_err(Into::into)?;
 
         Ok(())
     }

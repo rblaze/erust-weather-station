@@ -386,28 +386,8 @@ fn UCPD1_UCPD2_USB() {
 
         let prev_state = usb_device.state();
         if usb_device.poll(&mut [&mut serial.cdcacm]) {
-            match serial.poll_read(usb_device.bus()) {
-                Ok(_) => {
-                    // Read some data, wakeup coroutine.
-                    USB_READ_EVENT.post(());
-                }
-                Err(usbd_serial::UsbError::WouldBlock) => { /* false trigger, ignore */ }
-                Err(err) => {
-                    // TODO: pass error to reader?
-                    debug_rprintln!("USB serial read error: {:?}", err);
-                }
-            }
-            match serial.poll_write() {
-                Ok(_) => {
-                    // Wrote some data, buffer is free, wakeup coroutine.
-                    USB_WRITE_EVENT.post(());
-                }
-                Err(usbd_serial::UsbError::WouldBlock) => { /* false trigger, ignore */ }
-                Err(err) => {
-                    // TODO: pass error to writer?
-                    debug_rprintln!("USB serial write error: {:?}", err);
-                }
-            }
+            notify_on_poll(serial.poll_read(usb_device.bus()), &USB_READ_EVENT, "read");
+            notify_on_poll(serial.poll_write(), &USB_WRITE_EVENT, "write");
         }
 
         let new_state = usb_device.state();
@@ -435,6 +415,16 @@ fn UCPD1_UCPD2_USB() {
             }
         }
     });
+}
+
+fn notify_on_poll(result: Result<(), usbd_serial::UsbError>, event: &Mailbox<()>, direction: &str) {
+    match result {
+        Ok(()) => {
+            event.post(());
+        }
+        Err(usbd_serial::UsbError::WouldBlock) => {}
+        Err(err) => debug_rprintln!("USB serial {} error: {:?}", direction, err),
+    }
 }
 
 fn start_usb(cs: critical_section::CriticalSection<'_>) {
