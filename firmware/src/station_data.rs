@@ -121,7 +121,10 @@ impl StationData {
     pub fn maybe_record_history(&self, timestamp: Instant) {
         let mut history = self.history.borrow_mut();
 
-        if timestamp - history.last_recorded < HISTORY_INTERVAL {
+        if timestamp
+            .checked_duration_since(history.last_recorded)
+            .is_none_or(|elapsed| elapsed < HISTORY_INTERVAL)
+        {
             return;
         }
 
@@ -301,5 +304,88 @@ mod tests {
         );
         // Just before the oldest
         assert!(buffer.get_at(Instant::from_ticks(1099)).is_none());
+    }
+
+    #[test]
+    fn test_maybe_record_history_handles_sub_interval_and_out_of_order_timestamps() {
+        let data = StationData::new();
+        let interval_ticks = HISTORY_INTERVAL.as_ticks();
+
+        data.set_battery_millivolts(3900);
+        // Sub-interval from boot (0) is ignored.
+        data.maybe_record_history(Instant::from_ticks(interval_ticks - 1));
+        assert!(
+            data.get_history_at(Instant::from_ticks(interval_ticks))
+                .is_none()
+        );
+
+        // First full interval records an entry.
+        data.maybe_record_history(Instant::from_ticks(interval_ticks));
+        assert_eq!(
+            data.get_history_at(Instant::from_ticks(interval_ticks))
+                .unwrap()
+                .snapshot
+                .battery_millivolts,
+            3900
+        );
+
+        // Out-of-order earlier timestamp from a concurrent task must not panic or overwrite.
+        data.set_battery_millivolts(4100);
+        data.maybe_record_history(Instant::from_ticks(interval_ticks - 10));
+        assert_eq!(
+            data.get_history_at(Instant::from_ticks(interval_ticks * 2))
+                .unwrap()
+                .snapshot
+                .battery_millivolts,
+            3900
+        );
+
+        // Next full interval records the updated snapshot.
+        data.maybe_record_history(Instant::from_ticks(interval_ticks * 2));
+        assert_eq!(
+            data.get_history_at(Instant::from_ticks(interval_ticks * 2))
+                .unwrap()
+                .snapshot
+                .battery_millivolts,
+            4100
+        );
+    }
+
+    #[test]
+    fn test_set_voc_index_notifies_on_change_and_preserves_co2() {
+        use core::pin::pin;
+
+        use async_scheduler::executor::LocalExecutor;
+        use futures::{FutureExt, select_biased};
+
+        use crate::time::sleep;
+        use crate::time::tests::SimEnv;
+
+        let env = SimEnv::default();
+        let data = StationData::new();
+        data.set_co2_data(&sensirion::scd4x::Measurement {
+            co2_ppm: 540,
+            temp_celsius: 22.5,
+            humidity_percent: 45.0,
+            temp_raw: 0x6000,
+            humidity_raw: 0x7000,
+        });
+        // Drain the update posted by set_co2_data, then verify set_voc_index posts its own update.
+        let mut notified = false;
+        LocalExecutor::new(&env).run([pin!(async {
+            data.wait_for_update().await.unwrap();
+            data.set_voc_index(Some(105));
+            select_biased! {
+                res = data.wait_for_update().fuse() => {
+                    res.unwrap();
+                    notified = true;
+                }
+                () = sleep(Duration::from_secs(1)).fuse() => {}
+            }
+        })]);
+
+        assert!(notified);
+        assert_eq!(data.sensor_data().co2_ppm, 540);
+        assert_eq!(data.sensor_data().voc_index.map(NonZero::get), Some(105));
     }
 }
