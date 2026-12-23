@@ -49,6 +49,11 @@ const CO2_SAMPLING_INTERVAL: Duration = Duration::from_secs(30);
 const VOC_SAMPLING_INTERVAL: Duration = Duration::from_secs(10);
 const POLL_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const INIT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+// Restart SCD4x periodic measurements if no reading arrives within two full sampling periods
+// plus clock-drift margin (covers both I2C errors and silent power-cycles into Idle Mode).
+const CO2_RESTART_TIMEOUT: Duration = Duration::from_secs(65);
+// SCD4x `stop_periodic_measurement` max command execution time is 500 ms.
+const CO2_STOP_DELAY: MicrosDuration = MicrosDuration::from_millis(500);
 
 // Sensirion Low-Power Mode for SGP40 requires preheating the MOX hotplate for >= 170 ms before
 // starting the 30 ms measurement, then turning the heater off (~200 ms active).
@@ -83,6 +88,8 @@ where
     let start = now().await;
     let mut next_voc_poll = start;
     let mut next_co2_poll = start + CO2_SAMPLING_INTERVAL;
+    let mut last_co2_ok = start;
+    let mut co2_needs_restart = false;
     let mut comp_rh_ticks = DEFAULT_RH_TICKS;
     let mut comp_temp_ticks = DEFAULT_TEMP_TICKS;
 
@@ -99,22 +106,47 @@ where
         let mut co2_measurement = None;
 
         if current >= next_co2_poll {
-            match poll_co2_once(&mut co2_sensor) {
-                Ok(Some(measurement)) => {
-                    comp_rh_ticks = measurement.humidity_raw;
-                    comp_temp_ticks = measurement.temp_raw;
-                    system_data.set_co2_data(&measurement);
-                    next_co2_poll = current + CO2_SAMPLING_INTERVAL;
-                    co2_measurement = Some(measurement);
+            if !co2_needs_restart {
+                match poll_co2_once(&mut co2_sensor) {
+                    Ok(Some(measurement)) => {
+                        comp_rh_ticks = measurement.humidity_raw;
+                        comp_temp_ticks = measurement.temp_raw;
+                        system_data.set_co2_data(&measurement);
+                        last_co2_ok = current;
+                        next_co2_poll = current + CO2_SAMPLING_INTERVAL;
+                        co2_measurement = Some(measurement);
+                    }
+                    result => {
+                        if let Err(err) = result {
+                            debug_rprintln!("CO2 sensor poll error: {:?}", err);
+                        }
+                        if current
+                            .checked_duration_since(last_co2_ok)
+                            .is_some_and(|elapsed| elapsed >= CO2_RESTART_TIMEOUT)
+                        {
+                            debug_rprintln!("CO2 sensor stalled, restarting periodic measurement");
+                            co2_needs_restart = true;
+                        } else {
+                            // SCD4x runs on its own oscillator; retry shortly instead of waiting a
+                            // full 30 s cycle when the MCU wakes slightly early.
+                            next_co2_poll = current + POLL_RETRY_INTERVAL;
+                        }
+                    }
                 }
-                Ok(None) => {
-                    // SCD4x runs on its own oscillator; retry shortly instead of waiting a
-                    // full 30 s cycle when the MCU wakes slightly early.
-                    next_co2_poll = current + POLL_RETRY_INTERVAL;
-                }
-                Err(err) => {
-                    debug_rprintln!("CO2 sensor poll error: {:?}", err);
-                    next_co2_poll = current + POLL_RETRY_INTERVAL;
+            }
+
+            if co2_needs_restart {
+                match restart_co2_sensor(&mut co2_sensor).await {
+                    Ok(()) => {
+                        co2_needs_restart = false;
+                        let restarted_at = now().await;
+                        last_co2_ok = restarted_at;
+                        next_co2_poll = restarted_at + CO2_SAMPLING_INTERVAL;
+                    }
+                    Err(err) => {
+                        debug_rprintln!("CO2 sensor restart error: {:?}", err);
+                        next_co2_poll = now().await + INIT_RETRY_INTERVAL;
+                    }
                 }
             }
         }
@@ -191,6 +223,15 @@ async fn init_sensors<I2cBus: I2c>(
         }
     );
 
+    co2_sensor.start_low_power_periodic_measurement()?;
+    Ok(())
+}
+
+async fn restart_co2_sensor<I2cBus: I2c>(
+    co2_sensor: &mut SCD4x<I2cBus>,
+) -> Result<(), Error<I2cBus::Error>> {
+    co2_sensor.stop_periodic_measurement()?;
+    sleep_at_least(CO2_STOP_DELAY).await;
     co2_sensor.start_low_power_periodic_measurement()?;
     Ok(())
 }
@@ -310,6 +351,11 @@ mod tests {
         last_scd4x_cmd: [u8; 2],
         stop_calls: usize,
         fail_first_stop: bool,
+        start_periodic_calls: usize,
+        scd4x_periodic_running: bool,
+        power_loss_after_co2_read: Option<usize>,
+        power_loss_polls_remaining: usize,
+        power_loss_triggered: bool,
         data_ready_calls: usize,
         not_ready_on_poll: Option<usize>,
         read_measurement_calls: usize,
@@ -328,6 +374,11 @@ mod tests {
                 last_scd4x_cmd: [0; 2],
                 stop_calls: 0,
                 fail_first_stop: false,
+                start_periodic_calls: 0,
+                scd4x_periodic_running: false,
+                power_loss_after_co2_read: None,
+                power_loss_polls_remaining: 0,
+                power_loss_triggered: false,
                 data_ready_calls: 0,
                 not_ready_on_poll: None,
                 read_measurement_calls: 0,
@@ -352,6 +403,11 @@ mod tests {
             address: u8,
             operations: &mut [Operation<'_>],
         ) -> Result<(), Self::Error> {
+            if self.power_loss_triggered && self.power_loss_polls_remaining > 0 {
+                self.power_loss_polls_remaining -= 1;
+                return Err(MockBusError);
+            }
+
             match address {
                 SCD4X_ADDR => {
                     for op in operations {
@@ -360,9 +416,15 @@ mod tests {
                                 self.last_scd4x_cmd.copy_from_slice(&bytes[..2]);
                                 if self.last_scd4x_cmd == scd4x_cmd::STOP_PERIODIC_MEASUREMENTS {
                                     self.stop_calls += 1;
+                                    self.scd4x_periodic_running = false;
                                     if self.fail_first_stop && self.stop_calls == 1 {
                                         return Err(MockBusError);
                                     }
+                                } else if self.last_scd4x_cmd
+                                    == scd4x_cmd::START_LOW_POWER_PERIODIC_MEASUREMENT
+                                {
+                                    self.start_periodic_calls += 1;
+                                    self.scd4x_periodic_running = true;
                                 }
                             }
                             Operation::Read(buf) => match self.last_scd4x_cmd {
@@ -379,12 +441,13 @@ mod tests {
                                 }
                                 scd4x_cmd::GET_DATA_READY_STATUS => {
                                     self.data_ready_calls += 1;
-                                    let status =
-                                        if self.not_ready_on_poll == Some(self.data_ready_calls) {
-                                            0x8000
-                                        } else {
-                                            0x8001
-                                        };
+                                    let status = if !self.scd4x_periodic_running
+                                        || self.not_ready_on_poll == Some(self.data_ready_calls)
+                                    {
+                                        0x8000
+                                    } else {
+                                        0x8001
+                                    };
                                     write_word(buf, status);
                                 }
                                 scd4x_cmd::READ_MEASUREMENT => {
@@ -401,6 +464,13 @@ mod tests {
                                         == Some(self.read_measurement_calls)
                                     {
                                         buf[2] ^= 0xFF;
+                                    }
+                                    if self.power_loss_after_co2_read
+                                        == Some(self.read_measurement_calls)
+                                    {
+                                        self.power_loss_triggered = true;
+                                        self.scd4x_periodic_running = false;
+                                        self.heater_on = false;
                                     }
                                 }
                                 _ => {}
@@ -588,5 +658,40 @@ mod tests {
                 && !second_line.contains("VOC n/a"),
             "unexpected second serial line (voc={voc}): {second_line:?}",
         );
+    }
+
+    #[test]
+    fn task_restarts_scd4x_after_power_loss_and_recovers_sgp40() {
+        let env = SimEnv::default();
+        let data = StationData::new();
+        let serial = CaptureSerial::new();
+        let bus = RefCell::new(MockAirBus {
+            // Simulate temporary power loss after the first CO2 reading: several transactions
+            // fail and SCD4x boots back into Idle Mode (periodic measurements stopped).
+            power_loss_after_co2_read: Some(1),
+            power_loss_polls_remaining: 4,
+            ..MockAirBus::new()
+        });
+
+        let co2 = SCD4x::new(RefCellDevice::new(&bus));
+        let voc = SGP40::new(RefCellDevice::new(&bus));
+
+        LocalExecutor::new(&env).run([pin!(async {
+            select_biased! {
+                res = task(co2, voc, &serial, &data).fuse() => {
+                    panic!("co2::task unexpectedly exited: {res:?}");
+                }
+                () = sleep(Duration::from_secs(180)).fuse() => {}
+            }
+        })]);
+
+        let bus_ref = bus.borrow();
+        assert_eq!(bus_ref.stop_calls, 2);
+        assert_eq!(bus_ref.start_periodic_calls, 2);
+        assert!(bus_ref.scd4x_periodic_running);
+        assert!(bus_ref.read_measurement_calls >= 2);
+        assert!(data.sensor_data().co2_ppm >= 620);
+        assert!(data.sensor_data().voc_index.is_some());
+        assert!(!bus_ref.heater_on);
     }
 }
