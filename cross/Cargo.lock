@@ -181,6 +181,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
+name = "embedded-io"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
+
+[[package]]
 name = "firmware"
 version = "0.1.0"
 dependencies = [
@@ -485,7 +491,7 @@ dependencies = [
 [[package]]
 name = "stm32g0"
 version = "0.16.0"
-source = "git+https://github.com/stm32-rs/stm32-rs-nightlies#b8a3a52bcb3f79bddd04dcd4b3e5761d089f7473"
+source = "git+https://github.com/stm32-rs/stm32-rs-nightlies#0ff1f6f07b69087d86a618b932f45e460dcf5e6f"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
@@ -496,12 +502,13 @@ dependencies = [
 [[package]]
 name = "stm32g0-hal"
 version = "0.2.1"
-source = "git+https://github.com/rblaze/erust-stm32g0-hal.git#e8b469668c526e8081b66248e9ff8476582d5617"
+source = "git+https://github.com/rblaze/erust-stm32g0-hal.git#f28304827c6b4f5d36c517d2eb19776373eb6b41"
 dependencies = [
  "bitfield 0.19.5",
  "cortex-m",
  "critical-section",
  "embedded-hal 1.0.0",
+ "embedded-io 0.7.1",
  "fugit",
  "paste",
  "stm32g0",
@@ -580,7 +587,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "065e4eaf93db81d5adac82d9cef8f8da314cb640fa7f89534b972383f1cf80fc"
 dependencies = [
  "embedded-hal 0.2.7",
- "embedded-io",
+ "embedded-io 0.6.1",
  "nb 1.1.0",
  "usb-device",
 ]
